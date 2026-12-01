@@ -190,8 +190,8 @@ importers:
         specifier: 0.6.0
         version: 0.6.0(zod@4.6.7)
       '@tangle-network/agent-eval':
-        specifier: 1.0.22
-        version: 1.0.22
+        specifier: 2.0.29
+        version: 2.0.29
       '@tangle-network/agent-interface':
         specifier: 5.10.28
         version: 5.10.28
@@ -608,8 +608,8 @@ packages:
       '@modelcontextprotocol/sdk':
         optional: true
 
-  '@tangle-network/agent-eval@1.0.22':
-    resolution: {integrity: sha512-9FMo09KtekKFDKT5XNKHLch0ZuNf1uQ06M5ZNNxMnqxlxWMaBobQ2E+M2HDrilUTIX1avvnF2QWevEJMHYPHwQ==}
+  '@tangle-network/agent-eval@2.0.29':
+    resolution: {integrity: sha512-o5ylz+GEHOkNRXXmOXeOs/wuEcefDOUyhNXM3su39th2iFakdyInR8R3hO1hcZo3GoqH7RpnV8bJJeb/Q8MuiA==}
     engines: {node: '>=20.19.0'}
     hasBin: true
     peerDependencies:
@@ -624,8 +624,8 @@ packages:
   '@tangle-network/agent-trace-contract@2.2.2':
     resolution: {integrity: sha512-46CGFTHw1E+Fvykjdf3tS0ysQugv+DdM9TptHjALVeFzO+Z4Baiw6XWJLYiP3fx/UEk3QCIiITD1qoPi8XfgkA==}
 
-  '@tangle-network/harness-sessions@1.0.11':
-    resolution: {integrity: sha512-fE/tlWBf/sWGpa2KIc9ONI8sF8f/eOeFDneuu6XVHfMeR0V8aig64CFlIlE7GZVNpSy6VyeA5doSf+u2QYdj/Q==}
+  '@tangle-network/harness-sessions@1.0.18':
+    resolution: {integrity: sha512-Cpt2GQAT5YCq3ZeM+okiSxUx7grfsKZnvhdEp19v6jK6gsit9mPadortWoNnQloJ0MlPG+PQT+PzLqvZYmwwUg==}
     engines: {node: '>=22.13.0'}
     hasBin: true
 
@@ -2180,14 +2180,14 @@ snapshots:
       '@tangle-network/agent-trace-contract': 2.2.2
       zod: 4.6.7
 
-  '@tangle-network/agent-eval@1.0.22':
+  '@tangle-network/agent-eval@2.0.29':
     dependencies:
       '@asteasolutions/zod-to-openapi': 9.1.0(zod@4.6.7)
       '@hono/node-server': 2.1.5(hono@4.13.14)
       '@tangle-network/agent-core': 1.0.3
       '@tangle-network/agent-interface': 5.10.28
       '@tangle-network/agent-trace-contract': 2.2.2
-      '@tangle-network/harness-sessions': 1.0.11
+      '@tangle-network/harness-sessions': 1.0.18
       hono: 4.13.14
       linear-sum-assignment: 1.0.9
       re2js: 2.9.0
@@ -2204,7 +2204,7 @@ snapshots:
 
   '@tangle-network/agent-trace-contract@2.2.2': {}
 
-  '@tangle-network/harness-sessions@1.0.11':
+  '@tangle-network/harness-sessions@1.0.18':
     dependencies:
       '@tangle-network/agent-core': 1.0.3
       '@tangle-network/agent-trace-contract': 2.2.2
