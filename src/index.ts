@@ -75,7 +75,13 @@ export {
 export * from './optimization'
 export * from './pages-directory'
 export * from './promotion'
-export * from './proposals'
+export {
+  type ApplyKnowledgeWriteBlocksOptions,
+  type ApplyWriteBlocksResult,
+  applyKnowledgeWriteBlocks,
+  applyKnowledgeWriteBlocksFile,
+  type KnowledgeWriteIntakeRequest,
+} from './proposals'
 export * from './propose-from-finding'
 export * from './qmd-search-provider'
 export * from './rag-eval'

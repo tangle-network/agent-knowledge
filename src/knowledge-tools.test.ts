@@ -405,7 +405,7 @@ describe('tool view invalidation', () => {
     expect(recorded.pageDigests).toEqual({ [first.path]: current.pageDigest })
     const secondPath = 'knowledge/summary.md'
     const batch = await call('knowledge_record', {
-      proposal: proposal('eight') + `---FILE: ${secondPath}---\nSummary\n---END FILE---\n`,
+      proposal: `${proposal('eight')}---FILE: ${secondPath}---\nSummary\n---END FILE---\n`,
       expectedPageDigests: recorded.pageDigests,
     })
     expect(batch.pageDigest).toBeUndefined()
@@ -440,14 +440,14 @@ describe('tool view invalidation', () => {
     const stored = join(stores.storePath('run-a'), path)
     expect(await readFile(stored, 'utf8')).toBe(content)
     const updated = await call('knowledge_record', {
-      proposal: { path, content: content + 'A literal example.' },
+      proposal: { path, content: `${content}A literal example.` },
       expectedPageDigests: first.pageDigests,
     })
     const read = (await call('knowledge_read', { pageId: 'literal' })).page as {
       pageDigest: string
     }
     expect(updated.pageDigest).toBe(read.pageDigest)
-    expect(await readFile(stored, 'utf8')).toBe(content + 'A literal example.\n')
+    expect(await readFile(stored, 'utf8')).toBe(`${content}A literal example.\n`)
   })
 
   it('persists a new snapshot after a write without the store lock or the epoch', async () => {
