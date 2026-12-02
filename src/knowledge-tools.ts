@@ -18,6 +18,7 @@
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { toUSVString } from 'node:util'
 import { sha256DigestSchema, type ToolDefinition } from '@tangle-network/agent-interface'
 import { z } from 'zod'
 import {
@@ -48,7 +49,8 @@ import {
   type OriginatedPage,
   type RunScopedStores,
 } from './run-scoped'
-import { parseKnowledgeProposal } from './write-protocol'
+import { knowledgePageFromMarkdown } from './store'
+import { knowledgeWriteContent, parseKnowledgeProposal } from './write-protocol'
 
 export interface CreateKnowledgeToolsOptions {
   readonly stores: RunScopedStores
@@ -250,6 +252,20 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         const inheritedPages = intake === undefined ? [] : await inheritedOf(stores, runId)
         const paths = [...parsed.blocks.map((block) => block.path), ...parsed.deletes]
         const holder = `knowledge_record by ${options.actorId ?? 'an unnamed actor'} of ${paths.slice(0, 3).join(', ')}${paths.length > 3 ? ` and ${paths.length - 3} more` : ''}`
+        // Derive identities before the transaction from the bytes it will commit. A
+        // read after commit could identify a later writer's version of the same page.
+        const pageDigests = Object.fromEntries(
+          parsed.blocks.map(({ path, content }) => [
+            path,
+            knowledgePageDigest(
+              knowledgePageFromMarkdown(
+                path,
+                toUSVString(knowledgeWriteContent(content)),
+                pagesDirectory,
+              ),
+            ),
+          ]),
+        )
         const { value, timing } = await measureKnowledgeMutation(() =>
           withKnowledgeMutationLabel(holder, () =>
             applyKnowledgeWriteBlocks(stores.storePath(runId), input.proposal, {
@@ -264,9 +280,8 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         )
         return {
           ...value,
-          ...(value.written.length === 1
-            ? { pageDigest: value.pageDigests[value.written[0]!] }
-            : {}),
+          pageDigests,
+          ...(value.written.length === 1 ? { pageDigest: pageDigests[value.written[0]!] } : {}),
           removed: parsed.deletes,
           timing: timing ?? { lockWaitMs: 0, lockHoldMs: 0 },
         }

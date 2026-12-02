@@ -10,11 +10,10 @@ import { type KnowledgePagesOptions, normalizePagesDirectory } from './pages-dir
 import { type OriginatedPage, originatedPages } from './run-scoped'
 import { isKnowledgePagePath, knowledgePageFromMarkdown, readKnowledgePageViews } from './store'
 import { assertKnowledgeWriteIntake, type KnowledgeWriteIntakeOptions } from './write-intake'
-import { parseKnowledgeProposal } from './write-protocol'
+import { knowledgeWriteContent, parseKnowledgeProposal } from './write-protocol'
 
 export interface ApplyWriteBlocksResult {
   written: string[]
-  pageDigests: Record<string, Sha256Digest>
   warnings: string[]
 }
 
@@ -85,12 +84,11 @@ export async function applyKnowledgeWriteBlocks(
   return withKnowledgeMutation(
     root,
     async (lock) => {
-      const pageDigests: Record<string, Sha256Digest> = {}
       if (parsed.blocks.length > 0 || parsed.deletes.length > 0) {
         const mutations: Array<KnowledgeFileMutation & { content: string | null }> = [
           ...parsed.blocks.map((block) => ({
             path: block.path,
-            content: block.content.endsWith('\n') ? block.content : `${block.content}\n`,
+            content: knowledgeWriteContent(block.content),
           })),
           ...parsed.deletes.map((path) => ({ path, content: null })),
         ]
@@ -164,16 +162,6 @@ export async function applyKnowledgeWriteBlocks(
             },
           )
         }
-        // Identify the normalized bytes of this transaction before committing them. Reading
-        // the store afterward could return another writer's version.
-        for (const { path, content } of mutations) {
-          if (content !== null) {
-            const bytes = Buffer.from(content, 'utf8')
-            pageDigests[path] = knowledgePageDigest(
-              knowledgePageFromMarkdown(path, bytes.toString('utf8'), pagesDirectory),
-            )
-          }
-        }
         await commitKnowledgeFileMutations({
           root,
           transactionRoot: lock.transactionRoot,
@@ -186,11 +174,7 @@ export async function applyKnowledgeWriteBlocks(
           assertOwned: lock.assertOwned,
         })
       }
-      return {
-        written: parsed.blocks.map((block) => block.path),
-        pageDigests,
-        warnings: parsed.warnings,
-      }
+      return { written: parsed.blocks.map((block) => block.path), warnings: parsed.warnings }
     },
     { resumeTransaction: { purpose } },
   )
