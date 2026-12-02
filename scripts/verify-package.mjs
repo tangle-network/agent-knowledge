@@ -211,6 +211,29 @@ try {
     appDir,
   )
 
+  // Exercise the real consumer import from the packed tarball inside this clean app.
+  const pageWrite = run(process.execPath, ['--input-type=module', '--eval', String.raw`
+    import assert from 'node:assert/strict'
+    import { readFile } from 'node:fs/promises'
+    import { join } from 'node:path'
+    import { createKnowledgeTools, createRunScopedStores } from '@tangle-network/agent-knowledge'
+
+    const stores = createRunScopedStores({ root: join(process.cwd(), 'runs'), pagesDirectory: 'pages' })
+    const runId = 'packed-page'
+    await stores.init(runId)
+    const tools = createKnowledgeTools({ stores, runId, pagesDirectory: 'pages', retrieverVersion: 'package-check' })
+    const writer = tools.find(tool => tool.name === 'knowledge_record')
+    const path = 'pages/results.md', content = '# Results\r\n---END FILE---\r\n'
+    const first = await writer.handler({ proposal: { path, content } }, {})
+    const revised = content + 'Recorded result.\n'
+    const second = await writer.handler({ proposal: { path, content: revised }, expectedPageDigests: first.pageDigests }, {})
+    assert.match(first.pageDigest, /^sha256:[a-f0-9]{64}$/)
+    assert.notEqual(second.pageDigest, first.pageDigest)
+    assert.equal(await readFile(join(stores.storePath(runId), path), 'utf8'), revised)
+    console.log('Packed Knowledge consumer recorded literal Markdown and updated it with the returned digest.')
+  `], appDir)
+  console.log(pageWrite.trim())
+
   const cliName = process.platform === 'win32' ? 'agent-knowledge.cmd' : 'agent-knowledge'
   const cliVersion = run(join(appDir, 'node_modules', '.bin', cliName), ['version'], appDir).trim()
   if (cliVersion !== installedPackage.version) {
