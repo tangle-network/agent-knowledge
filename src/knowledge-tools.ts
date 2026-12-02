@@ -42,7 +42,7 @@ import {
 } from './knowledge-visibility'
 import { measureKnowledgeMutation, withKnowledgeMutationLabel } from './mutation-lock'
 import { normalizePagesDirectory } from './pages-directory'
-import { applyKnowledgeWriteBlocks, type KnowledgeWriteIntakeRequest } from './proposals'
+import { applyParsedKnowledgeProposal, type KnowledgeWriteIntakeRequest } from './proposals'
 import {
   isKnowledgeToolChain,
   loadKnowledgeToolChain,
@@ -120,10 +120,9 @@ const recordInput = z.object({
       'For each existing page you edit or delete, pass its path and the pageDigest from your last write or knowledge_read. Null requires a new page. Missing entries permit new pages only; a deletion always needs one.',
     ),
   proposal: z
-    .string()
-    .min(1)
+    .union([z.string().min(1), z.strictObject({ path: z.string().min(1), content: z.string() })])
     .describe(
-      'One or more complete FILE blocks and ---DELETE: <page-path>--- lines. A FILE block begins with ---FILE: <page-path>--- and ends with ---END FILE---, each on its own line, with the page content between them. A DELETE line removes the page. Every block must be valid; malformed or empty proposals change nothing and return an error.',
+      'One literal page as { path, content }, or one or more complete FILE blocks and ---DELETE: <page-path>--- lines. A FILE block begins with ---FILE: <page-path>--- and ends with ---END FILE---, each on its own line, with the page content between them. A DELETE line removes the page. Every block must be valid; malformed or empty proposals change nothing and return an error.',
     ),
 })
 const resolveInput = z.object({ references: z.array(z.string().min(1)).min(1) })
@@ -235,7 +234,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
 
     tool(
       'knowledge_record',
-      `Write pages into this run's store. Use complete blocks exactly like:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nUse paths under ${pagesDirectory}/. Both delimiters must be on their own lines. To delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. A write returns pageDigests keyed by path and pageDigest for a single written page. To update or delete a page, pass its last write digest or its knowledge_read digest in expectedPageDigests[path]. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
+      `Write pages into this run's store. For one page, pass proposal { path, content } to keep literal Markdown. For a batch, use complete blocks exactly like:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nUse paths under ${pagesDirectory}/. Both delimiters must be on their own lines. To delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. A write returns pageDigests keyed by path and pageDigest for a single written page. To update or delete a page, pass its last write digest or its knowledge_read digest in expectedPageDigests[path]. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
       recordInput,
       async (input) => {
         const parsed = parseKnowledgeProposal(input.proposal, [`${pagesDirectory}/`])
@@ -268,7 +267,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         )
         const { value, timing } = await measureKnowledgeMutation(() =>
           withKnowledgeMutationLabel(holder, () =>
-            applyKnowledgeWriteBlocks(stores.storePath(runId), input.proposal, {
+            applyParsedKnowledgeProposal(stores.storePath(runId), parsed, pagesDirectory, {
               ...pages,
               actorId: options.actorId,
               runId,

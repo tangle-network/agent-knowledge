@@ -433,6 +433,23 @@ describe('tool view invalidation', () => {
     })
   })
 
+  it('commits a literal Markdown page and uses its receipt for the next revision', async () => {
+    const path = 'knowledge/literal.md'
+    const content = '# Protocol notes\r\n---END FILE---\r\n```markdown\r\n'
+    const first = await call('knowledge_record', { proposal: { path, content } })
+    const stored = join(stores.storePath('run-a'), path)
+    expect(await readFile(stored, 'utf8')).toBe(content)
+    const updated = await call('knowledge_record', {
+      proposal: { path, content: content + 'A literal example.' },
+      expectedPageDigests: first.pageDigests,
+    })
+    const read = (await call('knowledge_read', { pageId: 'literal' })).page as {
+      pageDigest: string
+    }
+    expect(updated.pageDigest).toBe(read.pageDigest)
+    expect(await readFile(stored, 'utf8')).toBe(content + 'A literal example.\n')
+  })
+
   it('persists a new snapshot after a write without the store lock or the epoch', async () => {
     const path = stores.storePath('run-a')
     await writePage(path, 'budget', 'Retry budget is three attempts.')

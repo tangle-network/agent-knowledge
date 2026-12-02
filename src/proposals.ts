@@ -61,6 +61,16 @@ export async function applyKnowledgeWriteBlocks(
 ): Promise<ApplyWriteBlocksResult> {
   const pagesDirectory = normalizePagesDirectory(options.pagesDirectory)
   const parsed = parseKnowledgeProposal(proposalText, [`${pagesDirectory}/`])
+  return applyParsedKnowledgeProposal(root, parsed, pagesDirectory, options)
+}
+
+/** Commit one validated proposal through the shared mutation lock, intake and journal. */
+export async function applyParsedKnowledgeProposal(
+  root: string,
+  parsed: ReturnType<typeof parseKnowledgeProposal>,
+  pagesDirectory: string,
+  options: ApplyKnowledgeWriteBlocksOptions,
+): Promise<ApplyWriteBlocksResult> {
   const deleted = new Set(parsed.deletes)
   if (parsed.blocks.some((block) => deleted.has(block.path))) {
     throw new Error('A knowledge proposal cannot write and delete the same page.')
