@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+A successful `knowledge_record` call returns the written page digests. A caller can use the receipt for its next conditional edit.
+
 `knowledge_record` can delete a page with a `---DELETE: <page-path>---` line. A deletion requires the page's current `pageDigest` from `knowledge_read` in `expectedPageDigests`; a missing or stale digest, an absent page, an unsafe path, or a page both written and deleted refuses the whole proposal. Writes and deletions commit in one file transaction, and a deletion is journaled with `afterHash: null`, so retained history keeps the removed bytes with the actor and run. The result lists the deleted paths in `removed`.
 
 ## 23.0.7

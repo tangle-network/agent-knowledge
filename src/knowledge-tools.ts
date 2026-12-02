@@ -115,7 +115,7 @@ const recordInput = z.object({
     .record(z.string().min(1), sha256DigestSchema.nullable())
     .optional()
     .describe(
-      'For each existing page you edit or delete, pass its path and pageDigest from knowledge_read. Null requires a new page. Missing entries permit new pages only; a deletion always needs one.',
+      'For each existing page you edit or delete, pass its path and the pageDigest from your last write or knowledge_read. Null requires a new page. Missing entries permit new pages only; a deletion always needs one.',
     ),
   proposal: z
     .string()
@@ -233,7 +233,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
 
     tool(
       'knowledge_record',
-      `Write pages into this run's store. Use complete blocks exactly like:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nUse paths under ${pagesDirectory}/. Both delimiters must be on their own lines. To delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. To update or delete a page, first knowledge_read it and pass expectedPageDigests[path] = pageDigest. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
+      `Write pages into this run's store. Use complete blocks exactly like:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nUse paths under ${pagesDirectory}/. Both delimiters must be on their own lines. To delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. A write returns pageDigests keyed by path and pageDigest for a single written page. To update or delete a page, pass its last write digest or its knowledge_read digest in expectedPageDigests[path]. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
       recordInput,
       async (input) => {
         const parsed = parseKnowledgeProposal(input.proposal, [`${pagesDirectory}/`])
@@ -264,6 +264,9 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         )
         return {
           ...value,
+          ...(value.written.length === 1
+            ? { pageDigest: value.pageDigests[value.written[0]!] }
+            : {}),
           removed: parsed.deletes,
           timing: timing ?? { lockWaitMs: 0, lockHoldMs: 0 },
         }

@@ -22,8 +22,8 @@ const tools = createKnowledgeTools({
 `knowledge_record` writes into this run's store through the intake gate.
 Each proposal must contain complete `---FILE: <page-path>---` / `---END FILE---` blocks, with delimiters on separate lines.
 The tool rejects malformed, unsafe, or empty proposals before writing any pages.
-Read an existing page before editing it.
-Pass expectedPageDigests with the page path and pageDigest returned by knowledge_read.
+Each write returns `pageDigests` keyed by written path and `pageDigest` when it writes one page.
+Pass the digest from your last write or `knowledge_read` in `expectedPageDigests[path]` when editing or deleting an existing page.
 The write checks each digest under the store lock.
 A stale edit refuses the whole proposal and names the current digest.
 A `---DELETE: <page-path>---` line removes a page and requires its pageDigest in expectedPageDigests.
