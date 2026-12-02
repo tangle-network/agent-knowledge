@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 23.0.8
 
 A successful `knowledge_record` call returns the written page digests. A caller can use the receipt for its next conditional edit. The tool also accepts a single `proposal: { path, content }` so literal Markdown can use the same validated transaction as a FILE block.
 
