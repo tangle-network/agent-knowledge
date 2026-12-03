@@ -5,6 +5,11 @@ const DELETE_LINE = /^---\s*DELETE:\s*(.+?)\s*---\s*$/i
 const CLOSER_LINE = /^---\s*END\s+FILE\s*---\s*$/i
 const FENCE_LINE = /^\s{0,3}(```+|~~~+)/
 
+/** Knowledge persists a final newline for every FILE block. */
+export function knowledgeWriteContent(content: string): string {
+  return content.endsWith('\n') ? content : `${content}\n`
+}
+
 export function isSafeKnowledgePath(path: string, allowedPrefixes = ['knowledge/']): boolean {
   if (typeof path !== 'string' || path.trim() === '') return false
   // Path-safety validation must reject any control character that could be used
@@ -29,10 +34,16 @@ export function parseKnowledgeWriteBlocks(
 
 /** FILE blocks plus the paths of single-line `---DELETE: <path>---` blocks. */
 export function parseKnowledgeProposal(
-  text: string,
+  proposal: string | { path: string; content: string },
   allowedPrefixes = ['knowledge/'],
 ): KnowledgeWriteParseResult & { deletes: string[] } {
-  const lines = text.replace(/\r\n/g, '\n').split('\n')
+  if (typeof proposal !== 'string') {
+    if (!isSafeKnowledgePath(proposal.path, allowedPrefixes)) {
+      return { blocks: [], deletes: [], warnings: [`Unsafe page path "${proposal.path}".`] }
+    }
+    return { blocks: [proposal], deletes: [], warnings: [] }
+  }
+  const lines = proposal.replace(/\r\n/g, '\n').split('\n')
   const blocks: KnowledgeWriteParseResult['blocks'] = []
   const deletes: string[] = []
   const warnings: string[] = []

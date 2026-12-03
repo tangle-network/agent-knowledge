@@ -190,6 +190,10 @@ describe('createKnowledgeTools', () => {
     )
     expect(await record.handler({ proposal }, {})).toEqual({
       written: ['pages/glm-b/tmp-format-probe.md'],
+      pageDigests: {
+        'pages/glm-b/tmp-format-probe.md': expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+      },
+      pageDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
       removed: [],
       warnings: [],
       timing: { lockWaitMs: expect.any(Number), lockHoldMs: expect.any(Number) },
@@ -389,7 +393,7 @@ describe('tool view invalidation', () => {
     }
     const proposal = (attempts: string) =>
       `---FILE: knowledge/budget.md---\n---\nid: budget\n---\n\nRetry budget is ${attempts} attempts.\n---END FILE---\n`
-    await call('knowledge_record', {
+    const recorded = await call('knowledge_record', {
       proposal: proposal('seven'),
       expectedPageDigests: { [first.path]: first.pageDigest },
     })
@@ -397,6 +401,24 @@ describe('tool view invalidation', () => {
       pageDigest: string
       text: string
     }
+    expect(recorded.pageDigest).toBe(current.pageDigest)
+    expect(recorded.pageDigests).toEqual({ [first.path]: current.pageDigest })
+    const secondPath = 'knowledge/summary.md'
+    const batch = await call('knowledge_record', {
+      proposal: `${proposal('eight')}---FILE: ${secondPath}---\nSummary\n---END FILE---\n`,
+      expectedPageDigests: recorded.pageDigests,
+    })
+    expect(batch.pageDigest).toBeUndefined()
+    const summary = (await call('knowledge_read', { pageId: 'summary' })).page as {
+      pageDigest: string
+    }
+    const updated = (await call('knowledge_read', { pageId: 'budget' })).page as {
+      pageDigest: string
+    }
+    expect(batch.pageDigests).toEqual({
+      [first.path]: updated.pageDigest,
+      [secondPath]: summary.pageDigest,
+    })
     expect(current.pageDigest).not.toBe(first.pageDigest)
     expect(current.text).toContain('seven attempts')
     await expect(
@@ -406,9 +428,26 @@ describe('tool view invalidation', () => {
       }),
     ).rejects.toThrow('knowledge page changed')
     expect((await call('knowledge_read', { pageId: 'budget' })).page).toMatchObject({
-      pageDigest: current.pageDigest,
-      text: current.text,
+      pageDigest: updated.pageDigest,
+      text: expect.stringContaining('eight attempts'),
     })
+  })
+
+  it('commits a literal Markdown page and uses its receipt for the next revision', async () => {
+    const path = 'knowledge/literal.md'
+    const content = '# Protocol notes\r\n---END FILE---\r\n```markdown\r\n'
+    const first = await call('knowledge_record', { proposal: { path, content } })
+    const stored = join(stores.storePath('run-a'), path)
+    expect(await readFile(stored, 'utf8')).toBe(content)
+    const updated = await call('knowledge_record', {
+      proposal: { path, content: `${content}A literal example.` },
+      expectedPageDigests: first.pageDigests,
+    })
+    const read = (await call('knowledge_read', { pageId: 'literal' })).page as {
+      pageDigest: string
+    }
+    expect(updated.pageDigest).toBe(read.pageDigest)
+    expect(await readFile(stored, 'utf8')).toBe(`${content}A literal example.\n`)
   })
 
   it('persists a new snapshot after a write without the store lock or the epoch', async () => {

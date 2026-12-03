@@ -10,7 +10,7 @@ import { type KnowledgePagesOptions, normalizePagesDirectory } from './pages-dir
 import { type OriginatedPage, originatedPages } from './run-scoped'
 import { isKnowledgePagePath, knowledgePageFromMarkdown, readKnowledgePageViews } from './store'
 import { assertKnowledgeWriteIntake, type KnowledgeWriteIntakeOptions } from './write-intake'
-import { parseKnowledgeProposal } from './write-protocol'
+import { knowledgeWriteContent, parseKnowledgeProposal } from './write-protocol'
 
 export interface ApplyWriteBlocksResult {
   written: string[]
@@ -61,6 +61,16 @@ export async function applyKnowledgeWriteBlocks(
 ): Promise<ApplyWriteBlocksResult> {
   const pagesDirectory = normalizePagesDirectory(options.pagesDirectory)
   const parsed = parseKnowledgeProposal(proposalText, [`${pagesDirectory}/`])
+  return applyParsedKnowledgeProposal(root, parsed, pagesDirectory, options)
+}
+
+/** Commit one validated proposal through the shared mutation lock, intake and journal. */
+export async function applyParsedKnowledgeProposal(
+  root: string,
+  parsed: ReturnType<typeof parseKnowledgeProposal>,
+  pagesDirectory: string,
+  options: ApplyKnowledgeWriteBlocksOptions,
+): Promise<ApplyWriteBlocksResult> {
   const deleted = new Set(parsed.deletes)
   if (parsed.blocks.some((block) => deleted.has(block.path))) {
     throw new Error('A knowledge proposal cannot write and delete the same page.')
@@ -88,7 +98,7 @@ export async function applyKnowledgeWriteBlocks(
         const mutations: Array<KnowledgeFileMutation & { content: string | null }> = [
           ...parsed.blocks.map((block) => ({
             path: block.path,
-            content: block.content.endsWith('\n') ? block.content : `${block.content}\n`,
+            content: knowledgeWriteContent(block.content),
           })),
           ...parsed.deletes.map((path) => ({ path, content: null })),
         ]

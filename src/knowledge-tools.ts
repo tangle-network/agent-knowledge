@@ -18,6 +18,7 @@
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { toUSVString } from 'node:util'
 import { sha256DigestSchema, type ToolDefinition } from '@tangle-network/agent-interface'
 import { z } from 'zod'
 import {
@@ -41,14 +42,15 @@ import {
 } from './knowledge-visibility'
 import { measureKnowledgeMutation, withKnowledgeMutationLabel } from './mutation-lock'
 import { normalizePagesDirectory } from './pages-directory'
-import { applyKnowledgeWriteBlocks, type KnowledgeWriteIntakeRequest } from './proposals'
+import { applyParsedKnowledgeProposal, type KnowledgeWriteIntakeRequest } from './proposals'
 import {
   isKnowledgeToolChain,
   loadKnowledgeToolChain,
   type OriginatedPage,
   type RunScopedStores,
 } from './run-scoped'
-import { parseKnowledgeProposal } from './write-protocol'
+import { knowledgePageFromMarkdown } from './store'
+import { knowledgeWriteContent, parseKnowledgeProposal } from './write-protocol'
 
 export interface CreateKnowledgeToolsOptions {
   readonly stores: RunScopedStores
@@ -115,13 +117,12 @@ const recordInput = z.object({
     .record(z.string().min(1), sha256DigestSchema.nullable())
     .optional()
     .describe(
-      'For each existing page you edit or delete, pass its path and pageDigest from knowledge_read. Null requires a new page. Missing entries permit new pages only; a deletion always needs one.',
+      'For each existing page you edit or delete, pass its path and the pageDigest from your last write or knowledge_read. Null requires a new page. Missing entries permit new pages only; a deletion always needs one.',
     ),
   proposal: z
-    .string()
-    .min(1)
+    .union([z.string().min(1), z.strictObject({ path: z.string().min(1), content: z.string() })])
     .describe(
-      'One or more complete FILE blocks and ---DELETE: <page-path>--- lines. A FILE block begins with ---FILE: <page-path>--- and ends with ---END FILE---, each on its own line, with the page content between them. A DELETE line removes the page. Every block must be valid; malformed or empty proposals change nothing and return an error.',
+      'One literal page as { path, content }, or one or more complete FILE blocks and ---DELETE: <page-path>--- lines. A FILE block begins with ---FILE: <page-path>--- and ends with ---END FILE---, each on its own line, with the page content between them. A DELETE line removes the page. Every block must be valid; malformed or empty proposals change nothing and return an error.',
     ),
 })
 const resolveInput = z.object({ references: z.array(z.string().min(1)).min(1) })
@@ -233,7 +234,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
 
     tool(
       'knowledge_record',
-      `Write pages into this run's store. Use complete blocks exactly like:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nUse paths under ${pagesDirectory}/. Both delimiters must be on their own lines. To delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. To update or delete a page, first knowledge_read it and pass expectedPageDigests[path] = pageDigest. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
+      `Write pages into this run's store. For one page, pass proposal { path, content } to keep literal Markdown. For a batch, use complete blocks exactly like:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nUse paths under ${pagesDirectory}/. Both delimiters must be on their own lines. To delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. A write returns pageDigests keyed by path and pageDigest for a single written page. To update or delete a page, pass its last write digest or its knowledge_read digest in expectedPageDigests[path]. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
       recordInput,
       async (input) => {
         const parsed = parseKnowledgeProposal(input.proposal, [`${pagesDirectory}/`])
@@ -250,9 +251,23 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         const inheritedPages = intake === undefined ? [] : await inheritedOf(stores, runId)
         const paths = [...parsed.blocks.map((block) => block.path), ...parsed.deletes]
         const holder = `knowledge_record by ${options.actorId ?? 'an unnamed actor'} of ${paths.slice(0, 3).join(', ')}${paths.length > 3 ? ` and ${paths.length - 3} more` : ''}`
+        // Derive identities before the transaction from the bytes it will commit. A
+        // read after commit could identify a later writer's version of the same page.
+        const pageDigests = Object.fromEntries(
+          parsed.blocks.map(({ path, content }) => [
+            path,
+            knowledgePageDigest(
+              knowledgePageFromMarkdown(
+                path,
+                toUSVString(knowledgeWriteContent(content)),
+                pagesDirectory,
+              ),
+            ),
+          ]),
+        )
         const { value, timing } = await measureKnowledgeMutation(() =>
           withKnowledgeMutationLabel(holder, () =>
-            applyKnowledgeWriteBlocks(stores.storePath(runId), input.proposal, {
+            applyParsedKnowledgeProposal(stores.storePath(runId), parsed, pagesDirectory, {
               ...pages,
               actorId: options.actorId,
               runId,
@@ -264,6 +279,8 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         )
         return {
           ...value,
+          pageDigests,
+          ...(value.written.length === 1 ? { pageDigest: pageDigests[value.written[0]!] } : {}),
           removed: parsed.deletes,
           timing: timing ?? { lockWaitMs: 0, lockHoldMs: 0 },
         }

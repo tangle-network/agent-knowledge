@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, statfs, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -14,7 +14,7 @@ it.skipIf(process.platform !== 'linux')(
         'bash',
         [
           '-c',
-          'ulimit -n 256; exec "$1" "$2" run tests/event-store-low-fd.test.ts --maxWorkers 1 --testTimeout 60000',
+          'ulimit -n 256 && exec "$1" "$2" run tests/event-store-low-fd.test.ts --maxWorkers 1 --testTimeout 60000',
           'bash',
           process.execPath,
           resolve('node_modules/vitest/vitest.mjs'),
@@ -33,7 +33,8 @@ it.skipIf(process.platform !== 'linux')(
       expect(result.stdout).toContain('1 passed')
       return
     }
-    const root = await mkdtemp(join(tmpdir(), 'knowledge-low-fd-'))
+    expect(await readFile('/proc/self/limits', 'utf8')).toMatch(/^Max open files\s+256\s+256\s/m)
+    const root = await descriptorFixtureRoot()
     try {
       await mkdir(join(root, '.agent-knowledge'))
       const events = Array.from({ length: 1000 }, (_, i) => ({
@@ -57,3 +58,22 @@ it.skipIf(process.platform !== 'linux')(
   },
   75000,
 )
+
+async function descriptorFixtureRoot(): Promise<string> {
+  // Both the journal and the migrated log contain up to 1,000 payloads and 256
+  // index buckets. Leave room for their staged copies and filesystem metadata.
+  try {
+    const space = await statfs('/dev/shm')
+    if (
+      space.type === 0x01021994 &&
+      space.bavail * space.bsize >= 32 * 1024 ** 2 &&
+      space.ffree >= 4096
+    ) {
+      return await mkdtemp('/dev/shm/knowledge-low-fd-')
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? ''
+    if (!['ENOENT', 'EACCES', 'EROFS', 'ENOSPC', 'EDQUOT'].includes(code)) throw error
+  }
+  return mkdtemp(join(tmpdir(), 'knowledge-low-fd-'))
+}
