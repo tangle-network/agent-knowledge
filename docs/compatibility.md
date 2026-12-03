@@ -1,7 +1,7 @@
 # Compatibility and peer versions
 
-Knowledge 23 requires Node.js 22.12 or later, Interface 5, and Eval 1 or Eval 2. Eval 2 is
-admitted from Knowledge 23.0.7.
+Knowledge 23 requires Node.js 22.12 or later and Interface 5. Eval 1 is supported throughout
+the Knowledge 23 line. Eval 2 support starts at Knowledge 23.0.7 and Eval 3 support at 23.0.9.
 
 `package.json` owns the supported Eval versions: the `@tangle-network/agent-eval` peer range,
 one caret per supported major joined by `||`, and its exact development pin. Eval states that a

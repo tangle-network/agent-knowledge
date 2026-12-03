@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.9
+
+Knowledge supports agent-eval 3 alongside agent-eval 1 and 2. The packed-consumer and official optimizer checks exercise all three majors.
+
 ## 23.0.8
 
 A successful `knowledge_record` call returns the written page digests. A caller can use the receipt for its next conditional edit. The tool also accepts a single `proposal: { path, content }` so literal Markdown can use the same validated transaction as a FILE block.
