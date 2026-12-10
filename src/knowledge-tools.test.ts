@@ -17,6 +17,7 @@ import { promisify } from 'node:util'
 import type { ToolDefinition } from '@tangle-network/agent-interface'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { KnowledgeCitationResolutionError } from './citation-resolution'
+import { persistKnowledgeVisibilitySnapshot, prepareKnowledgeBrief } from './index'
 import { malformedKnowledgeRecordCalls } from './knowledge-record.test-fixture'
 import { createKnowledgeTools, openRunKnowledgeFeed } from './knowledge-tools'
 import {
@@ -222,6 +223,19 @@ describe('createKnowledgeTools', () => {
     const first = recorded[0]!
     expect(first.visibility.artifact).toBeDefined()
     expect(recorded[1]!.visibility.artifact).toEqual(first.visibility.artifact)
+    const pages = await stores.loadChain('run-a')
+    const rank = prepareKnowledgeBrief(pages)
+    for (const receipt of recorded) {
+      expect(rank(receipt.query).citationIds).toEqual(
+        receipt.results.map((result) => result.pageId),
+      )
+    }
+    expect(
+      await persistKnowledgeVisibilitySnapshot(
+        stores.storePath('run-a'),
+        createKnowledgeVisibilitySnapshot(pages),
+      ),
+    ).toEqual(first.visibility.artifact)
     expect(
       await readdir(join(stores.storePath('run-a'), '.agent-knowledge/retrieval-visibility')),
     ).toHaveLength(1)
