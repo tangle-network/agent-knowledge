@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.10
+
+Committed discoveries can route to scoped agent inboxes with retained offers, acknowledgements and bounded classifier work. Hosts can reuse prepared retrieval and persist exact visibility artifacts for additional authorized page sets. A recovered alert request without its original host decision is identified in the publication ledger for coverage reporting.
+
 ## 23.0.9
 
 Knowledge supports agent-eval 3 alongside agent-eval 1 and 2. The packed-consumer and official optimizer checks exercise all three majors.

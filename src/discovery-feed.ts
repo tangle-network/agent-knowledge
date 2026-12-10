@@ -47,6 +47,8 @@ export type FeedLedgerChange =
       revision: string
       sequence: number
       globalAlert?: true
+      /** A marked revision was recovered before the host had retained its admission decision. */
+      globalAlertUnverified?: true
       authorId?: string
     }
   | { kind: 'queue' | 'classify'; actorId: string; item: RoutedFeedItem }
@@ -412,7 +414,7 @@ export class KnowledgeFeedRouter {
     const absent = new Set(this.#options.ledger?.publications() ?? this.#posts.keys())
     for (const publication of publications) {
       absent.delete(publication.key)
-      this.publish(publication)
+      this.#batch(() => this.#publish(publication, true))
     }
     for (const key of absent) this.remove(key)
   }
@@ -428,7 +430,7 @@ export class KnowledgeFeedRouter {
     })
   }
 
-  #publish(publication: FeedPublication): void {
+  #publish(publication: FeedPublication, recovered = false): void {
     const previous = this.#posts.get(publication.key)
     if (previous?.publication.revision === publication.revision) return
     const retainedSequence = this.#options.ledger?.publicationSequence(
@@ -444,6 +446,7 @@ export class KnowledgeFeedRouter {
     const global =
       retainedSequence === undefined &&
       publication.globalAlert === true &&
+      !recovered &&
       !!publication.authorId?.trim() &&
       this.#options.allowGlobalAlert?.(publication) === true
     if (retainedSequence === undefined) {
@@ -454,6 +457,9 @@ export class KnowledgeFeedRouter {
         sequence,
         ...(publication.authorId ? { authorId: publication.authorId } : {}),
         ...(global ? { globalAlert: true } : {}),
+        ...(recovered && publication.globalAlert === true && this.#options.allowGlobalAlert
+          ? { globalAlertUnverified: true }
+          : {}),
       })
     }
     if (global) {
