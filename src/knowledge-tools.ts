@@ -130,6 +130,8 @@ function prepareView(chain: readonly OriginatedPage[]) {
 type FeedScope = {
   stores: RunScopedStores
   runId: string
+  changed: Map<string, string | null>
+  refresh(chain: readonly OriginatedPage[], visibility: KnowledgeVisibilitySnapshot): void
   snapshot: string | undefined
   generation: number
 }
@@ -182,20 +184,19 @@ function publicationFor(
 
 function buildFeedView(chain: readonly OriginatedPage[], visibility: KnowledgeVisibilitySnapshot) {
   const byKey = new Map<string, { entry: OriginatedPage; pageDigest: string }>()
-  const publications: FeedPublication[] = []
   const citationCounts = new Map<string, number>()
-  const versions = new Set<string>()
   for (const visible of visibility.entries) {
     const entry = chain[visible.position]!
-    versions.add(feedVersionKey(visible.origin, visible.pageDigest))
     const reference = feedKey(visible.origin, visible.pageId)
     citationCounts.set(reference, (citationCounts.get(reference) ?? 0) + 1)
     if (entry.page.path.endsWith('.b64')) continue
-    const post = publicationFor(entry.origin, entry.page, visible.pageDigest)
-    byKey.set(post.key, { entry, pageDigest: visible.pageDigest })
-    publications.push(post)
+    byKey.set(feedKey(entry.origin, entry.page.path), { entry, pageDigest: visible.pageDigest })
   }
-  return { byKey, publications, versions, citationCounts }
+  function* publications() {
+    for (const { entry, pageDigest } of byKey.values())
+      yield publicationFor(entry.origin, entry.page, pageDigest)
+  }
+  return { byKey, publications, citationCounts }
 }
 
 function feedView(chain: readonly OriginatedPage[], visibility: KnowledgeVisibilitySnapshot) {
@@ -212,33 +213,60 @@ function feedView(chain: readonly OriginatedPage[], visibility: KnowledgeVisibil
 export async function openRunKnowledgeFeed(
   stores: RunScopedStores,
   runId: string,
-  options: Omit<KnowledgeFeedRouterOptions, 'tokenize' | 'loadPublication'> = {},
+  options: Omit<KnowledgeFeedRouterOptions, 'tokenize' | 'loadPublication' | 'history'> = {},
 ): Promise<KnowledgeFeedRouter> {
-  // Share a simultaneous recovery read across classifier slots. Sources are loaded only for
-  // unresolved decisions and still have to match the exact committed revision.
-  const lookup = async () => {
-    const { chain } = await loadKnowledgeToolChain(stores, runId)
-    return feedView(chain, prepareView(chain).visibility).byKey
-  }
-  let reading: ReturnType<typeof lookup> | undefined
+  const initial = await loadKnowledgeToolChain(stores, runId)
+  let chain = initial.chain
+  let visibility = prepareView(chain).visibility
   const router = new KnowledgeFeedRouter({
     ...options,
     tokenize: tokenizeText,
-    async loadPublication(edge) {
-      reading ??= lookup().finally(() => {
-        reading = undefined
-      })
-      const current = (await reading).get(edge.key)
-      if (current && feedVersionKey(current.entry.origin, current.pageDigest) === edge.revision) {
-        return publicationFor(current.entry.origin, current.entry.page, current.pageDigest)
+    ...(options.ledger && {
+      history: {
+        find(key: string) {
+          const current = feedView(chain, visibility).byKey.get(key)
+          return (
+            current && publicationFor(current.entry.origin, current.entry.page, current.pageDigest)
+          )
+        },
+        *candidates(context: string, limit: number) {
+          if (options.broadcast) {
+            yield* feedView(chain, visibility).publications()
+            return
+          }
+          for (const { page, origin } of prepareView(chain).brief(context, { limit }).results) {
+            if (!page.path.endsWith('.b64'))
+              yield publicationFor(origin, page, immutablePageDigest(page))
+          }
+        },
+      },
+    }),
+  })
+  router.reconcile(feedView(chain, visibility).publications())
+  const changed = new Map<string, string | null>()
+  feedScopes.set(router, {
+    stores,
+    runId,
+    snapshot: visibility.snapshotDigest,
+    generation: 0,
+    changed,
+    refresh(nextChain, nextVisibility) {
+      const previous = feedView(chain, visibility).byKey
+      chain = nextChain
+      visibility = nextVisibility
+      const current = feedView(chain, visibility).byKey
+      for (const [key, { entry, pageDigest }] of current) {
+        const projected = changed.has(key) ? changed.get(key) : previous.get(key)?.pageDigest
+        if (projected !== pageDigest)
+          router.publish(publicationFor(entry.origin, entry.page, pageDigest))
       }
-      return undefined
+      for (const key of previous.keys())
+        if (!current.has(key) && changed.get(key) !== null) router.remove(key)
+      for (const [key, revision] of changed)
+        if (revision !== null && !previous.has(key) && !current.has(key)) router.remove(key)
+      changed.clear()
     },
   })
-  const view = await loadKnowledgeToolChain(stores, runId)
-  const { visibility } = prepareView(view.chain)
-  router.reconcile(feedView(view.chain, visibility).publications)
-  feedScopes.set(router, { stores, runId, snapshot: visibility.snapshotDigest, generation: 0 })
   return router
 }
 
@@ -365,7 +393,11 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         if (input.cursor) router!.acknowledgeCursor(actorId, input.cursor)
         seen = new Set()
       } else {
-        const visible = feedView(view.chain, prepared.visibility).versions
+        const visible = new Set(
+          prepared.visibility.entries.map((entry) =>
+            feedVersionKey(entry.origin, entry.pageDigest),
+          ),
+        )
         const previous = input.cursor
           ? await readFeedCursor(root, input.cursor, runId, actorId)
           : []
@@ -435,6 +467,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
     })
     await options.recordRetrieval?.(receipt)
     const edges = receipt.results.map((result) => ({
+      subjects: [citationSubject(result.pageId, result.origin), citationSubject(result.pageId)],
       key: feedKey(result.origin, result.path),
       revision: feedVersionKey(result.origin, result.pageDigest),
     }))
@@ -499,7 +532,11 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         if (router && interest !== undefined && resolution.resolved) {
           const { origin, page } = resolution.resolved
           router.observe(options.actorId!, [
-            { key: feedKey(origin, page.path), revision: feedVersionKey(origin, digestOf(page)) },
+            {
+              key: feedKey(origin, page.path),
+              revision: feedVersionKey(origin, digestOf(page)),
+              subjects: [citationSubject(page.id, origin), citationSubject(page.id)],
+            },
           ])
         }
         return {
@@ -581,10 +618,15 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
                 .filter((path) => !path.endsWith('.b64'))
                 .map((path) => {
                   const written = writtenPages.get(path)!
+                  scope.changed.set(feedKey('here', path), written.pageDigest)
                   return publicationFor('here', written.page, written.pageDigest, options.actorId)
                 }),
             )
-            for (const path of parsed.deletes) router.remove(feedKey('here', path))
+            for (const path of parsed.deletes) {
+              const key = feedKey('here', path)
+              scope.changed.set(key, null)
+              router.remove(key)
+            }
           } catch {
             // Knowledge remains committed even if its optional routing projection fails.
             feedWarning =
@@ -649,7 +691,7 @@ function routedFeedBrief(
 ) {
   const view = feedView(chain, visibility)
   if (scope.snapshot !== visibility.snapshotDigest && scope.generation === generation) {
-    router.reconcile(view.publications)
+    scope.refresh(chain, visibility)
     scope.snapshot = visibility.snapshotDigest
   }
   router.acknowledge(actorId, seen)
