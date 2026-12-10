@@ -7,6 +7,7 @@ export * from './claim-evidence'
 export * from './claim-grounding'
 export * from './claim-ledger'
 export * from './discovery'
+export * from './discovery-feed'
 // Atomic, fsync-durable, symlink-safe writes. Exported because every consumer
 // that keeps a journal needs a write that survives `kill -9`, and the only
 // alternative to reaching this is reimplementing it worse.
