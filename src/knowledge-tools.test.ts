@@ -82,8 +82,8 @@ describe('createKnowledgeTools', () => {
     const invoke = async (bound: Map<string, ToolDefinition>, name: string, input: unknown) =>
       await bound.get(name)!.handler(input, {}) as Record<string, unknown>
     const published = await invoke(publisher, 'knowledge_record', { proposal: { path: 'knowledge/discovery.md', content: '---\nid: discovery\n---\n# Quantum obstruction\nFirst proof obstruction.' } })
-    const boundary = await invoke(reader, 'knowledge_read', { pageId: 'discovery' })
-    expect(boundary.feedHint).toContain('1 relevant unread')
+    expect(router.nudge('receiver')).toEqual({ count: 1, urgent: 0 })
+    expect(router.nudge('receiver')).toBeUndefined()
     const first = await invoke(reader, 'knowledge_feed', {})
     expect(first.citationIds).toEqual(['here::discovery'])
     expect(first.receipt).toBeUndefined()
