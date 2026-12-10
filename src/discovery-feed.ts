@@ -215,6 +215,8 @@ export class KnowledgeFeedRouter {
     }
     this.#options = options
     this.#sequence = options.ledger?.sequence ?? 0
+    // Check the retained alert index on each actor's first safe boundary after restart.
+    this.#lastGlobal = this.#sequence
     this.#classifierBatchSize = bounded(options.classifierBatchSize, 32, 1024)
     this.#queueLimit = bounded(options.queueLimit, 64, 1024)
     this.#concurrency = bounded(options.classifierConcurrency, 4, 64)
