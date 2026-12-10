@@ -4,7 +4,7 @@
 
 ## Give an agent the tools
 
-`createKnowledgeTools` returns provider-neutral `ToolDefinition[]` for search, read, record, and resolve. Knowledge owns what each tool does; a runtime only transports the definitions and the calls.
+`createKnowledgeTools` returns provider-neutral `ToolDefinition[]` for search, feed, read, record, and resolve. Knowledge owns what each tool does; a runtime only transports the definitions and the calls.
 
 ```ts
 const tools = createKnowledgeTools({
@@ -18,6 +18,7 @@ const tools = createKnowledgeTools({
 ```
 
 `knowledge_search` builds a brief and mints a retrieval receipt on every call, so retrieval is recorded by the infrastructure rather than claimed by the run.
+The [feed contract](../README.md#give-an-agent-the-tools) covers registration, pending revisions, restart and receipts.
 `knowledge_read` reports an id visible at two origins as `ambiguous` with both candidates, and never chooses one.
 `knowledge_record` writes into this run's store through the intake gate.
 Pass `proposal: { path, content }` to record a single page with literal Markdown. A text proposal uses complete `---FILE: <page-path>---` / `---END FILE---` blocks, with delimiters on separate lines.

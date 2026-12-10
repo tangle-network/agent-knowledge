@@ -17,8 +17,9 @@ import { promisify } from 'node:util'
 import type { ToolDefinition } from '@tangle-network/agent-interface'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { KnowledgeCitationResolutionError } from './citation-resolution'
+import { persistKnowledgeVisibilitySnapshot, prepareKnowledgeBrief } from './index'
 import { malformedKnowledgeRecordCalls } from './knowledge-record.test-fixture'
-import { createKnowledgeTools } from './knowledge-tools'
+import { createKnowledgeTools, openRunKnowledgeFeed } from './knowledge-tools'
 import {
   assertKnowledgeRetrievalMatchesVisibility,
   assertKnowledgeRetrievalMatchesVisibilityArtifact,
@@ -70,6 +71,149 @@ async function writePage(storeRoot: string, id: string, body: string) {
 }
 
 describe('createKnowledgeTools', () => {
+  it('routes committed writes to scoped agent inboxes, without requiring a query or copying the receipt into model context', async () => {
+    const router = await openRunKnowledgeFeed(stores, 'run-a', {
+      allowGlobalAlert: (publication) => publication.authorId === 'director',
+    })
+    const bind = (actorId: string, feedContext?: string) =>
+      new Map(
+        createKnowledgeTools({
+          stores,
+          runId: 'run-a',
+          actorId,
+          retrieverVersion: 'test-routed-feed',
+          feedRouter: router,
+          ...(feedContext === undefined ? {} : { feedContext }),
+          recordRetrieval: (receipt) => {
+            recorded.push(receipt)
+          },
+        }).map((entry) => [entry.name, entry]),
+      )
+    const publisher = bind('publisher')
+    const reader = bind('receiver', 'quantum obstruction')
+    const invoke = async (bound: Map<string, ToolDefinition>, name: string, input: unknown) =>
+      (await bound.get(name)!.handler(input, {})) as Record<string, unknown>
+    const published = await invoke(publisher, 'knowledge_record', {
+      proposal: {
+        path: 'knowledge/discovery.md',
+        content: '---\nid: discovery\n---\n# Quantum obstruction\nFirst proof obstruction.',
+      },
+    })
+    expect(router.nudge('receiver')).toEqual({ count: 1, urgent: 0 })
+    expect(router.nudge('receiver')).toBeUndefined()
+    const first = await invoke(reader, 'knowledge_feed', {})
+    expect(first.citationIds).toEqual(['here::discovery'])
+    expect(first.receipt).toBeUndefined()
+    expect(recorded[0]?.actorId).toBe('receiver')
+    expect(recorded[0]?.attributes.policy).toBe('publication-routing-v1')
+    expect(recorded[0]?.results[0]?.pageDigest).toBe(published.pageDigest)
+    await assertKnowledgeRetrievalMatchesVisibilityArtifact(recorded[0]!, (ref) =>
+      readFile(new URL(ref.uri)),
+    )
+    const other = bind('late', 'quantum obstruction')
+    expect((await invoke(other, 'knowledge_feed', {})).citationIds).toEqual(['here::discovery'])
+    await expect(invoke(other, 'knowledge_feed', { cursor: first.nextCursor })).rejects.toThrow(
+      'scope mismatch',
+    )
+    expect(
+      (await invoke(reader, 'knowledge_feed', { cursor: first.nextCursor })).citationIds,
+    ).toEqual([])
+    const revised = await invoke(publisher, 'knowledge_record', {
+      proposal: {
+        path: 'knowledge/discovery.md',
+        content: '---\nid: discovery\n---\n# Quantum obstruction\nSecond proof obstruction.',
+      },
+      expectedPageDigests: { 'knowledge/discovery.md': published.pageDigest },
+    })
+    const latest = await invoke(reader, 'knowledge_feed', { cursor: first.nextCursor })
+    expect(latest.citationIds).toEqual(['here::discovery'])
+    expect(recorded.at(-1)?.results[0]?.pageDigest).toBe(revised.pageDigest)
+
+    const director = bind('director', 'calculus')
+    const biologist = bind('biologist', 'photosynthesis')
+    const advisory = (id: string, flag: boolean) => ({
+      proposal: {
+        path: `knowledge/${id}.md`,
+        content: `---\nid: ${id}\nauthorId: director\nglobalAlert: ${flag}\n---\n# Correction\nThe calibration changed.`,
+      },
+    })
+    await invoke(publisher, 'knowledge_record', advisory('forged', true))
+    await invoke(director, 'knowledge_record', advisory('ordinary', false))
+    expect((await invoke(biologist, 'knowledge_feed', {})).citationIds).toEqual([])
+    await invoke(director, 'knowledge_record', advisory('correction', true))
+    const alert = await invoke(biologist, 'knowledge_feed', {})
+    expect(alert.citationIds).toEqual(['here::correction'])
+    expect(recorded.at(-1)?.results[0]?.reasons).toContain('feed:global-alert')
+    expect((await invoke(director, 'knowledge_feed', {})).citationIds).toEqual([])
+    expect(
+      (await invoke(biologist, 'knowledge_feed', { cursor: alert.nextCursor })).citationIds,
+    ).toEqual([])
+    expect((await invoke(bind('newcomer', 'geology'), 'knowledge_feed', {})).citationIds).toEqual([
+      'here::correction',
+    ])
+  })
+
+  it('feeds new and revised discoveries to independent actors with durable replayable cursors', async () => {
+    const bind = (actorId: string, boundStores = stores) =>
+      createKnowledgeTools({
+        stores: boundStores,
+        runId: 'run-a',
+        actorId,
+        retrieverVersion: 'test-feed',
+        recordRetrieval: (receipt) => {
+          recorded.push(receipt)
+        },
+      }).find((tool) => tool.name === 'knowledge_feed')!
+    const feed = async (actor: string, cursor?: string, boundStores = stores) =>
+      (await bind(actor, boundStores).handler(
+        {
+          question: 'quantum obstruction',
+          limit: 1,
+          ...(cursor === undefined ? {} : { cursor }),
+        },
+        {},
+      )) as { citationIds: string[]; nextCursor: string; receipt: KnowledgeRetrievalReceipt }
+    await call('knowledge_record', {
+      proposal: {
+        path: 'knowledge/a.md',
+        content: '---\nid: a\n---\n# Quantum obstruction\nProof obstruction A.',
+      },
+    })
+    await call('knowledge_record', {
+      proposal: {
+        path: 'knowledge/b.md',
+        content: '---\nid: b\n---\n# Quantum obstruction\nProof obstruction B.',
+      },
+    })
+    const first = await feed('worker-a')
+    expect(first.citationIds).toHaveLength(1)
+    const other = await feed('worker-b')
+    expect(other.citationIds).toEqual(first.citationIds)
+    await expect(feed('worker-b', first.nextCursor)).rejects.toThrow('scope mismatch')
+    const reopened = createRunScopedStores({ root, sharedRoot: shared })
+    const second = await feed('worker-a', first.nextCursor, reopened)
+    expect(second.citationIds).toHaveLength(1)
+    expect(second.citationIds).not.toEqual(first.citationIds)
+    expect((await feed('worker-a', first.nextCursor)).citationIds).toEqual(second.citationIds)
+    expect((await feed('worker-a', second.nextCursor)).citationIds).toEqual([])
+    const revised = first.citationIds[0]!
+    const old = (await call('knowledge_read', { pageId: revised })) as {
+      page: { path: string; pageDigest: string }
+    }
+    await call('knowledge_record', {
+      proposal: {
+        path: old.page.path,
+        content: `---\nid: ${revised}\n---\n# Quantum obstruction\nRevised proof with a new obstruction.`,
+      },
+      expectedPageDigests: { [old.page.path]: old.page.pageDigest },
+    })
+    const update = await feed('worker-a', second.nextCursor)
+    expect(update.citationIds).toEqual([revised])
+    await assertKnowledgeRetrievalMatchesVisibilityArtifact(update.receipt, (ref) =>
+      readFile(new URL(ref.uri)),
+    )
+  })
+
   it('persists one exact visibility artifact for concurrent receipts and verifies it after mutation', async () => {
     await writePage(stores.storePath('run-a'), 'budget', 'Retry budget is three attempts.')
     await Promise.all([
@@ -79,6 +223,19 @@ describe('createKnowledgeTools', () => {
     const first = recorded[0]!
     expect(first.visibility.artifact).toBeDefined()
     expect(recorded[1]!.visibility.artifact).toEqual(first.visibility.artifact)
+    const pages = await stores.loadChain('run-a')
+    const rank = prepareKnowledgeBrief(pages)
+    for (const receipt of recorded) {
+      expect(rank(receipt.query).citationIds).toEqual(
+        receipt.results.map((result) => result.pageId),
+      )
+    }
+    expect(
+      await persistKnowledgeVisibilitySnapshot(
+        stores.storePath('run-a'),
+        createKnowledgeVisibilitySnapshot(pages),
+      ),
+    ).toEqual(first.visibility.artifact)
     expect(
       await readdir(join(stores.storePath('run-a'), '.agent-knowledge/retrieval-visibility')),
     ).toHaveLength(1)

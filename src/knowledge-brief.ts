@@ -17,6 +17,7 @@ import {
   resolveKnowledgeCitation,
 } from './citation-resolution'
 import type { OriginatedKnowledgeSearchResult } from './knowledge-use-receipts'
+import { immutablePageDigest } from './knowledge-visibility'
 import { tokenizeText } from './lexical-index'
 import {
   assembleLexicalIndex,
@@ -103,6 +104,12 @@ function defaultPageTerms(page: KnowledgePage): LexicalPageTerms {
   return terms
 }
 
+/** Internal identity for one visible page revision, including its origin. */
+export function feedVersionKey(origin: string, pageDigest: string): string {
+  return JSON.stringify([origin, pageDigest])
+}
+
+/** Prepare an authorized, fixed page set once and rank multiple questions against it. */
 export function prepareKnowledgeBrief(visiblePages: readonly OriginatedPage[]) {
   if (!Array.isArray(visiblePages)) {
     throw new TypeError('knowledge brief requires the visible pages')
@@ -145,7 +152,11 @@ export function prepareKnowledgeBrief(visiblePages: readonly OriginatedPage[]) {
     tokenizeText,
     DEFAULT_FIELD_BOOSTS,
   )
-  return (question: string, options: KnowledgeBriefOptions = {}): KnowledgeBrief => {
+  return (
+    question: string,
+    options: KnowledgeBriefOptions = {},
+    seenVersions?: ReadonlySet<string>,
+  ): KnowledgeBrief => {
     if (typeof question !== 'string' || question.trim().length === 0) {
       throw new TypeError('knowledge brief question must be a non-empty string')
     }
@@ -160,6 +171,16 @@ export function prepareKnowledgeBrief(visiblePages: readonly OriginatedPage[]) {
       lexicalIndex,
       limit,
       excludeInvalidated,
+      ...(seenVersions === undefined
+        ? {}
+        : {
+            predicate: (page: KnowledgePage) => {
+              const entry = originals.get(page)!
+              return !seenVersions.has(
+                feedVersionKey(entry.origin, immutablePageDigest(entry.page)),
+              )
+            },
+          }),
       ...(options.tags === undefined ? {} : { tags: options.tags }),
       ...(options.kinds === undefined ? {} : { kinds: options.kinds }),
     }).map((hit) => {
@@ -204,6 +225,7 @@ export function prepareKnowledgeBrief(visiblePages: readonly OriginatedPage[]) {
         tags: options.tags === undefined ? null : [...options.tags],
         kinds: options.kinds === undefined ? null : [...options.kinds],
         maxChars: maxChars ?? null,
+        ...(seenVersions === undefined ? {} : { feedSeenVersions: [...seenVersions].sort() }),
       }),
       hits: Object.freeze(hits),
       citationIds: Object.freeze(hits.map((hit) => hit.citationId)),
