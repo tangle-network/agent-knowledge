@@ -447,25 +447,6 @@ for (const name of names) {
       : `${name}: removed from the workspace; nothing left to version`)
     continue
   }
-  // A refused tag can leave main declaring a version above the next admissible patch.
-  // Verify the complete built archive against npm when correcting that reservation.
-  // Both the declared and candidate versions must still be unpublished.
-  if (isHigher(headEntry.manifest.version, baseEntry.manifest.version) &&
-      headEntry.manifest.publishConfig?.registry === baseEntry.manifest.publishConfig?.registry) {
-    const registry = headEntry.manifest.publishConfig?.registry ?? 'https://registry.npmjs.org'
-    const versions = publishedVersions(name, ['--registry', registry])
-    const previous = versions.map(triple).filter(Boolean).sort(order).at(-1)?.join('.')
-    if (previous && isHigher(previous, headEntry.manifest.version) &&
-        !versions.includes(baseEntry.manifest.version) && !versions.includes(headEntry.manifest.version)) {
-      const work = mkdtempSync(join(tmpdir(), 'release-correction-'))
-      try {
-        const directory = resolve(repoRoot, dirname(headEntry.path))
-        const archive = npm(['pack', directory, '--ignore-scripts', '--pack-destination', work, '--silent']).trim().split('\n').at(-1)
-        inspected.push(admitArchive(join(work, archive)))
-      } finally { rmSync(work, {recursive: true, force: true}) }
-      continue
-    }
-  }
   const context = {
     path: headEntry.path,
     name,
@@ -489,6 +470,24 @@ for (const name of names) {
       missingRecord: surfaceRecordPath(dirname(headEntry.path)),
     })
     continue
+  }
+  // A refused tag can leave main declaring a version above the next admissible patch.
+  // Verify the complete built archive against npm when correcting that reservation.
+  // Both the declared and candidate versions must still be unpublished.
+  if (changes.length === 0 && isHigher(headEntry.manifest.version, baseEntry.manifest.version)) {
+    const registry = headEntry.manifest.publishConfig?.registry ?? 'https://registry.npmjs.org'
+    const versions = publishedVersions(name, ['--registry', registry])
+    const previous = versions.map(triple).filter(Boolean).sort(order).at(-1)?.join('.')
+    if (previous && isHigher(previous, headEntry.manifest.version) &&
+        !versions.includes(baseEntry.manifest.version) && !versions.includes(headEntry.manifest.version)) {
+      const work = mkdtempSync(join(tmpdir(), 'release-correction-'))
+      try {
+        const directory = resolve(repoRoot, dirname(headEntry.path))
+        const archive = npm(['pack', directory, '--ignore-scripts', '--pack-destination', work, '--silent']).trim().split('\n').at(-1)
+        inspected.push(admitArchive(join(work, archive)))
+      } finally { rmSync(work, {recursive: true, force: true}) }
+      continue
+    }
   }
   // A record appearing for the first time states the surface as it already is,
   // so there is nothing yet to have changed against.
