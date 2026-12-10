@@ -31,7 +31,7 @@ export interface KnowledgeFeedRouterOptions {
     candidates: readonly FeedCandidate[],
     signal: AbortSignal,
   ) => Promise<Readonly<Record<string, number>>>
-  readonly candidateLimit?: number
+  readonly classifierBatchSize?: number
   readonly queueLimit?: number
   readonly classifierConcurrency?: number
   readonly classifierBacklog?: number
@@ -44,7 +44,7 @@ interface Recipient {
   generation: number
   terms: Set<string>
   queue: Map<string, RoutedFeedItem>
-  arrivals: number
+  arrivals: Set<string>
   lastNudge: number
   reviewedKeys: Set<string>
 }
@@ -100,19 +100,19 @@ export class KnowledgeFeedRouter {
   readonly #addressed = new Map<string, Set<string>>()
   readonly #reviewers = new Map<string, Set<string>>()
   readonly #jobs: RouteJob[] = []
-  readonly #candidateLimit: number
+  readonly #classifierBatchSize: number
   readonly #queueLimit: number
   readonly #concurrency: number
   readonly #backlog: number
   readonly #timeout: number
   #sequence = 0
   #active = 0
-  #exploration = 0
-  #stats = { published: 0, candidatePairs: 0, shortlistedPairs: 0, truncatedPairs: 0, skippedCommonTerms: 0, classifierCalls: 0, fallbackCalls: 0, evictions: 0, nudges: 0 }
+  #exploration: IterableIterator<string> | undefined
+  #stats = { published: 0, candidatePairs: 0, shortlistedPairs: 0, skippedCommonTerms: 0, classifierCalls: 0, fallbackCalls: 0, evictions: 0, nudges: 0 }
 
   constructor(options: KnowledgeFeedRouterOptions) {
     this.#options = options
-    this.#candidateLimit = bounded(options.candidateLimit, 32, 1024)
+    this.#classifierBatchSize = bounded(options.classifierBatchSize, 32, 1024)
     this.#queueLimit = bounded(options.queueLimit, 64, 1024)
     this.#concurrency = bounded(options.classifierConcurrency, 4, 64)
     this.#backlog = bounded(options.classifierBacklog, 16, 1024)
@@ -132,7 +132,7 @@ export class KnowledgeFeedRouter {
       for (const term of previous.terms) remove(this.#interests, term, actorId)
       for (const key of previous.queue.keys()) this.#posts.get(key)?.queuedFor.delete(actorId)
     }
-    const actor: Recipient = { context: compact, generation: ++this.#sequence, terms: this.#tokens(compact), queue: new Map(), arrivals: 0, lastNudge: -Infinity, reviewedKeys: previous?.reviewedKeys ?? new Set() }
+    const actor: Recipient = { context: compact, generation: ++this.#sequence, terms: this.#tokens(compact), queue: new Map(), arrivals: new Set(), lastNudge: -Infinity, reviewedKeys: previous?.reviewedKeys ?? new Set() }
     this.#recipients.set(actorId, actor)
     for (const term of actor.terms) add(this.#interests, term, actorId)
     const seed = new Set(this.#addressed.get(actorId) ?? [])
@@ -159,7 +159,11 @@ export class KnowledgeFeedRouter {
   remove(key: string): void {
     const post = this.#posts.get(key)
     if (!post) return
-    for (const actorId of post.queuedFor) this.#recipients.get(actorId)?.queue.delete(key)
+    for (const actorId of post.queuedFor) {
+      const actor = this.#recipients.get(actorId)
+      actor?.queue.delete(key)
+      actor?.arrivals.delete(post.publication.revision)
+    }
     for (const term of post.terms) remove(this.#terms, term, key)
     for (const actorId of post.publication.recipients ?? []) remove(this.#addressed, actorId, key)
     this.#posts.delete(key)
@@ -193,7 +197,7 @@ export class KnowledgeFeedRouter {
       const actors = this.#interests.get(term)
       if (!actors) continue
       // Ubiquitous interests do not select recipients on their own in a wide swarm.
-      if (this.#recipients.size >= 64 && actors.size > Math.max(32, this.#recipients.size / 4)) {
+      if (this.#common(actors.size)) {
         this.#stats.skippedCommonTerms++
         continue
       }
@@ -208,24 +212,32 @@ export class KnowledgeFeedRouter {
     }
     this.#stats.candidatePairs += candidates.length
     candidates.sort((a, b) => b.score - a.score || a.actorId.localeCompare(b.actorId))
-    const selected = candidates.slice(0, this.#candidateLimit)
-    this.#stats.truncatedPairs += candidates.length - selected.length
+    const selected = candidates
     // A small semantic exploration lane can catch disjoint-vocabulary matches.
     if (this.#options.classify && this.#recipients.size > 1) {
-      const ids = [...this.#recipients.keys()]
       const selectedIds = new Set(selected.map((candidate) => candidate.actorId))
-      for (let i = 0; i < Math.min(2, ids.length); i++) {
-        const actorId = ids[this.#exploration++ % ids.length]!
+      for (let i = 0; i < Math.min(2, this.#recipients.size); i++) {
+        this.#exploration ??= this.#recipients.keys()
+        let next = this.#exploration.next()
+        if (next.done) { this.#exploration = this.#recipients.keys(); next = this.#exploration.next() }
+        if (next.done) break
+        const actorId = next.value
         if (actorId === publication.authorId || addressed.has(actorId) || selectedIds.has(actorId)) continue
         const actor = this.#recipients.get(actorId)!
         selected.push({ actorId, context: actor.context, generation: actor.generation, score: 0 })
+        selectedIds.add(actorId)
       }
     }
     this.#stats.shortlistedPairs += selected.length
     if (selected.length === 0) return
-    const job = { post, candidates: selected }
-    if (!this.#options.classify) this.#apply(job, undefined, 'interest')
-    else if (this.#jobs.length >= this.#backlog) {
+    if (!this.#options.classify) this.#apply({ post, candidates: selected }, undefined, 'interest')
+    else for (let offset = 0; offset < selected.length; offset += this.#classifierBatchSize) {
+      this.#schedule({ post, candidates: selected.slice(offset, offset + this.#classifierBatchSize) })
+    }
+  }
+
+  #schedule(job: RouteJob): void {
+    if (this.#jobs.length >= this.#backlog) {
       this.#stats.fallbackCalls++
       this.#apply(job, undefined, 'fallback')
     } else {
@@ -242,16 +254,20 @@ export class KnowledgeFeedRouter {
     }
   }
 
+  #common(frequency: number): boolean {
+    return this.#recipients.size >= 64 && frequency > Math.max(32, this.#recipients.size * 0.9)
+  }
+
   #weight(frequency: number): number {
     if (this.#recipients.size < 8) return 1.1
-    return 0.1 + Math.log((this.#recipients.size + 1) / (frequency + 1))
+    return 0.4 + Math.log((this.#recipients.size + 1) / (frequency + 1))
   }
 
   #score(post: PublicationState, actor: Recipient): number {
     let weight = 0
     for (const term of post.terms) if (actor.terms.has(term)) {
       const frequency = this.#interests.get(term)?.size ?? 0
-      weight += this.#weight(frequency)
+      if (!this.#common(frequency)) weight += this.#weight(frequency)
     }
     return 1 - Math.exp(-weight)
   }
@@ -310,11 +326,12 @@ export class KnowledgeFeedRouter {
     if (actor.queue.size > this.#queueLimit) {
       const worst = [...actor.queue.values()].sort(compare).at(-1)!
       actor.queue.delete(worst.key)
+      actor.arrivals.delete(worst.revision)
       this.#posts.get(worst.key)?.queuedFor.delete(actorId)
       this.#stats.evictions++
       if (worst === item) return
     }
-    actor.arrivals++
+    actor.arrivals.add(item.revision)
   }
 
   /** Acknowledgement is explicit; an offered result is not evidence of use. */
@@ -323,15 +340,9 @@ export class KnowledgeFeedRouter {
     if (!actor) return
     for (const [key, item] of actor.queue) if (revisions.has(item.revision)) {
       actor.queue.delete(key)
+      actor.arrivals.delete(item.revision)
       this.#posts.get(key)?.queuedFor.delete(actorId)
-      actor.reviewedKeys.delete(key)
-      actor.reviewedKeys.add(key)
-      add(this.#reviewers, key, actorId)
-      if (actor.reviewedKeys.size > 256) {
-        const oldest = actor.reviewedKeys.values().next().value!
-        actor.reviewedKeys.delete(oldest)
-        remove(this.#reviewers, oldest, actorId)
-      }
+      this.#rememberExposure(actorId, actor, key)
     }
   }
 
@@ -341,20 +352,39 @@ export class KnowledgeFeedRouter {
     return [...actor.queue.values()].sort(compare).slice(0, limit)
   }
 
-  offered(actorId: string): void {
+  #rememberExposure(actorId: string, actor: Recipient, key: string): void {
+    actor.reviewedKeys.delete(key)
+    actor.reviewedKeys.add(key)
+    add(this.#reviewers, key, actorId)
+    if (actor.reviewedKeys.size > 256) {
+      const oldest = actor.reviewedKeys.values().next().value!
+      actor.reviewedKeys.delete(oldest)
+      remove(this.#reviewers, oldest, actorId)
+    }
+  }
+
+  offered(actorId: string, items: readonly Pick<RoutedFeedItem, 'key' | 'revision'>[]): void {
     const actor = this.#recipients.get(actorId)
-    if (actor) actor.arrivals = 0
+    if (!actor) return
+    for (const item of items) {
+      actor.arrivals.delete(item.revision)
+      this.#rememberExposure(actorId, actor, item.key)
+      const current = this.#posts.get(item.key)
+      if (current?.publication.invalidated && current.publication.revision !== item.revision) {
+        this.#enqueue(actorId, current, 2, 'addressed')
+      }
+    }
   }
 
   /** Arrival-gated advisory. Idle polling does not repeatedly nag the agent. */
   nudge(actorId: string): { count: number; urgent: number } | undefined {
     const actor = this.#recipients.get(actorId)
-    if (!actor || !actor.arrivals || !actor.queue.size) return undefined
+    if (!actor || !actor.arrivals.size || !actor.queue.size) return undefined
     const now = this.#options.now?.() ?? Date.now()
     const urgent = [...actor.queue.values()].filter((item) => item.score >= URGENT).length
     if (now - actor.lastNudge < (urgent ? 15_000 : 60_000)) return undefined
     actor.lastNudge = now
-    actor.arrivals = 0
+    actor.arrivals.clear()
     this.#stats.nudges++
     return { count: actor.queue.size, urgent }
   }
