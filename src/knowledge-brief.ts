@@ -109,6 +109,7 @@ export function feedVersionKey(origin: string, pageDigest: string): string {
   return JSON.stringify([origin, pageDigest])
 }
 
+/** Prepare an authorized, fixed page set once and rank multiple questions against it. */
 export function prepareKnowledgeBrief(visiblePages: readonly OriginatedPage[]) {
   if (!Array.isArray(visiblePages)) {
     throw new TypeError('knowledge brief requires the visible pages')

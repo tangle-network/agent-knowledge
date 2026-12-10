@@ -47,6 +47,7 @@ export {
   DEFAULT_KNOWLEDGE_BRIEF_LIMIT,
   type KnowledgeBrief,
   type KnowledgeBriefOptions,
+  prepareKnowledgeBrief,
 } from './knowledge-brief'
 export {
   type KnowledgeStateScope,

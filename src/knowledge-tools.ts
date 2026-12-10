@@ -825,6 +825,14 @@ const verifiedArtifacts = new Map<string, string>()
 const persisting = new Map<string, Promise<void>>()
 const MAX_VERIFIED_ARTIFACTS = 1024
 
+/** Persist an exact visibility snapshot alongside retrieval receipts in a host-owned store. */
+export function persistKnowledgeVisibilitySnapshot(
+  root: string,
+  snapshot: KnowledgeVisibilitySnapshot,
+) {
+  return persistVisibility(root, snapshot, encodeKnowledgeVisibilitySnapshot(snapshot))
+}
+
 async function persistVisibility(
   root: string,
   snapshot: ReturnType<typeof createKnowledgeVisibilitySnapshot>,
