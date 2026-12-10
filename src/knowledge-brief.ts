@@ -170,12 +170,16 @@ export function prepareKnowledgeBrief(visiblePages: readonly OriginatedPage[]) {
       lexicalIndex,
       limit,
       excludeInvalidated,
-      ...(seenVersions === undefined ? {} : {
-        predicate: (page: KnowledgePage) => {
-          const entry = originals.get(page)!
-          return !seenVersions.has(feedVersionKey(entry.origin, immutablePageDigest(entry.page)))
-        },
-      }),
+      ...(seenVersions === undefined
+        ? {}
+        : {
+            predicate: (page: KnowledgePage) => {
+              const entry = originals.get(page)!
+              return !seenVersions.has(
+                feedVersionKey(entry.origin, immutablePageDigest(entry.page)),
+              )
+            },
+          }),
       ...(options.tags === undefined ? {} : { tags: options.tags }),
       ...(options.kinds === undefined ? {} : { kinds: options.kinds }),
     }).map((hit) => {

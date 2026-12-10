@@ -72,16 +72,30 @@ async function writePage(storeRoot: string, id: string, body: string) {
 describe('createKnowledgeTools', () => {
   it('routes committed writes to scoped agent inboxes, without requiring a query or copying the receipt into model context', async () => {
     const router = await openRunKnowledgeFeed(stores, 'run-a')
-    const bind = (actorId: string, feedContext?: string) => new Map(createKnowledgeTools({
-      stores, runId: 'run-a', actorId, retrieverVersion: 'test-routed-feed', feedRouter: router,
-      ...(feedContext === undefined ? {} : { feedContext }),
-      recordRetrieval: (receipt) => { recorded.push(receipt) },
-    }).map((entry) => [entry.name, entry]))
+    const bind = (actorId: string, feedContext?: string) =>
+      new Map(
+        createKnowledgeTools({
+          stores,
+          runId: 'run-a',
+          actorId,
+          retrieverVersion: 'test-routed-feed',
+          feedRouter: router,
+          ...(feedContext === undefined ? {} : { feedContext }),
+          recordRetrieval: (receipt) => {
+            recorded.push(receipt)
+          },
+        }).map((entry) => [entry.name, entry]),
+      )
     const publisher = bind('publisher')
     const reader = bind('receiver', 'quantum obstruction')
     const invoke = async (bound: Map<string, ToolDefinition>, name: string, input: unknown) =>
-      await bound.get(name)!.handler(input, {}) as Record<string, unknown>
-    const published = await invoke(publisher, 'knowledge_record', { proposal: { path: 'knowledge/discovery.md', content: '---\nid: discovery\n---\n# Quantum obstruction\nFirst proof obstruction.' } })
+      (await bound.get(name)!.handler(input, {})) as Record<string, unknown>
+    const published = await invoke(publisher, 'knowledge_record', {
+      proposal: {
+        path: 'knowledge/discovery.md',
+        content: '---\nid: discovery\n---\n# Quantum obstruction\nFirst proof obstruction.',
+      },
+    })
     expect(router.nudge('receiver')).toEqual({ count: 1, urgent: 0 })
     expect(router.nudge('receiver')).toBeUndefined()
     const first = await invoke(reader, 'knowledge_feed', {})
@@ -90,13 +104,22 @@ describe('createKnowledgeTools', () => {
     expect(recorded[0]?.actorId).toBe('receiver')
     expect(recorded[0]?.attributes.policy).toBe('publication-routing-v1')
     expect(recorded[0]?.results[0]?.pageDigest).toBe(published.pageDigest)
-    await assertKnowledgeRetrievalMatchesVisibilityArtifact(recorded[0]!, (ref) => readFile(new URL(ref.uri)))
+    await assertKnowledgeRetrievalMatchesVisibilityArtifact(recorded[0]!, (ref) =>
+      readFile(new URL(ref.uri)),
+    )
     const other = bind('late', 'quantum obstruction')
     expect((await invoke(other, 'knowledge_feed', {})).citationIds).toEqual(['here::discovery'])
-    await expect(invoke(other, 'knowledge_feed', { cursor: first.nextCursor })).rejects.toThrow('scope mismatch')
-    expect((await invoke(reader, 'knowledge_feed', { cursor: first.nextCursor })).citationIds).toEqual([])
+    await expect(invoke(other, 'knowledge_feed', { cursor: first.nextCursor })).rejects.toThrow(
+      'scope mismatch',
+    )
+    expect(
+      (await invoke(reader, 'knowledge_feed', { cursor: first.nextCursor })).citationIds,
+    ).toEqual([])
     const revised = await invoke(publisher, 'knowledge_record', {
-      proposal: { path: 'knowledge/discovery.md', content: '---\nid: discovery\n---\n# Quantum obstruction\nSecond proof obstruction.' },
+      proposal: {
+        path: 'knowledge/discovery.md',
+        content: '---\nid: discovery\n---\n# Quantum obstruction\nSecond proof obstruction.',
+      },
       expectedPageDigests: { 'knowledge/discovery.md': published.pageDigest },
     })
     const latest = await invoke(reader, 'knowledge_feed', { cursor: first.nextCursor })
@@ -105,21 +128,37 @@ describe('createKnowledgeTools', () => {
   })
 
   it('feeds new and revised discoveries to independent actors with durable replayable cursors', async () => {
-    const bind = (actorId: string, boundStores = stores) => createKnowledgeTools({
-      stores: boundStores,
-      runId: 'run-a',
-      actorId,
-      retrieverVersion: 'test-feed',
-      recordRetrieval: (receipt) => { recorded.push(receipt) },
-    }).find((tool) => tool.name === 'knowledge_feed')!
+    const bind = (actorId: string, boundStores = stores) =>
+      createKnowledgeTools({
+        stores: boundStores,
+        runId: 'run-a',
+        actorId,
+        retrieverVersion: 'test-feed',
+        recordRetrieval: (receipt) => {
+          recorded.push(receipt)
+        },
+      }).find((tool) => tool.name === 'knowledge_feed')!
     const feed = async (actor: string, cursor?: string, boundStores = stores) =>
-      await bind(actor, boundStores).handler({
-        question: 'quantum obstruction',
-        limit: 1,
-        ...(cursor === undefined ? {} : { cursor }),
-      }, {}) as { citationIds: string[]; nextCursor: string; receipt: KnowledgeRetrievalReceipt }
-    await call('knowledge_record', { proposal: { path: 'knowledge/a.md', content: '---\nid: a\n---\n# Quantum obstruction\nProof obstruction A.' } })
-    await call('knowledge_record', { proposal: { path: 'knowledge/b.md', content: '---\nid: b\n---\n# Quantum obstruction\nProof obstruction B.' } })
+      (await bind(actor, boundStores).handler(
+        {
+          question: 'quantum obstruction',
+          limit: 1,
+          ...(cursor === undefined ? {} : { cursor }),
+        },
+        {},
+      )) as { citationIds: string[]; nextCursor: string; receipt: KnowledgeRetrievalReceipt }
+    await call('knowledge_record', {
+      proposal: {
+        path: 'knowledge/a.md',
+        content: '---\nid: a\n---\n# Quantum obstruction\nProof obstruction A.',
+      },
+    })
+    await call('knowledge_record', {
+      proposal: {
+        path: 'knowledge/b.md',
+        content: '---\nid: b\n---\n# Quantum obstruction\nProof obstruction B.',
+      },
+    })
     const first = await feed('worker-a')
     expect(first.citationIds).toHaveLength(1)
     const other = await feed('worker-b')
@@ -132,14 +171,21 @@ describe('createKnowledgeTools', () => {
     expect((await feed('worker-a', first.nextCursor)).citationIds).toEqual(second.citationIds)
     expect((await feed('worker-a', second.nextCursor)).citationIds).toEqual([])
     const revised = first.citationIds[0]!
-    const old = await call('knowledge_read', { pageId: revised }) as { page: { path: string; pageDigest: string } }
+    const old = (await call('knowledge_read', { pageId: revised })) as {
+      page: { path: string; pageDigest: string }
+    }
     await call('knowledge_record', {
-      proposal: { path: old.page.path, content: `---\nid: ${revised}\n---\n# Quantum obstruction\nRevised proof with a new obstruction.` },
+      proposal: {
+        path: old.page.path,
+        content: `---\nid: ${revised}\n---\n# Quantum obstruction\nRevised proof with a new obstruction.`,
+      },
       expectedPageDigests: { [old.page.path]: old.page.pageDigest },
     })
     const update = await feed('worker-a', second.nextCursor)
     expect(update.citationIds).toEqual([revised])
-    await assertKnowledgeRetrievalMatchesVisibilityArtifact(update.receipt, (ref) => readFile(new URL(ref.uri)))
+    await assertKnowledgeRetrievalMatchesVisibilityArtifact(update.receipt, (ref) =>
+      readFile(new URL(ref.uri)),
+    )
   })
 
   it('persists one exact visibility artifact for concurrent receipts and verifies it after mutation', async () => {

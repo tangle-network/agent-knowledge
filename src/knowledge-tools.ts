@@ -19,7 +19,11 @@ import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { toUSVString } from 'node:util'
-import { canonicalCandidateDigest, sha256DigestSchema, type ToolDefinition } from '@tangle-network/agent-interface'
+import {
+  canonicalCandidateDigest,
+  sha256DigestSchema,
+  type ToolDefinition,
+} from '@tangle-network/agent-interface'
 import { z } from 'zod'
 import {
   formatKnowledgeCitationReference,
@@ -27,17 +31,25 @@ import {
   resolveKnowledgeCitation,
   resolveKnowledgeCitations,
 } from './citation-resolution'
-import { KnowledgeFeedRouter, type FeedPublication, type KnowledgeFeedRouterOptions } from './discovery-feed'
+import {
+  type FeedPublication,
+  KnowledgeFeedRouter,
+  type KnowledgeFeedRouterOptions,
+} from './discovery-feed'
 import { isMissingFile, readRegularFileWithinRoot, writeFileDurableWithinRoot } from './durable-fs'
-import { feedVersionKey, type KnowledgeBriefOptions, prepareKnowledgeBrief } from './knowledge-brief'
+import {
+  feedVersionKey,
+  type KnowledgeBriefOptions,
+  prepareKnowledgeBrief,
+} from './knowledge-brief'
 import {
   createKnowledgeRetrievalReceipt,
   createKnowledgeVisibilitySnapshot,
   encodeKnowledgeVisibilitySnapshot,
   type KnowledgeRetrievalReceipt,
-  type OriginatedKnowledgeSearchResult,
   type KnowledgeVisibilitySnapshot,
   knowledgeVisibilityArtifactRef,
+  type OriginatedKnowledgeSearchResult,
 } from './knowledge-use-receipts'
 import {
   immutablePageDigest,
@@ -105,7 +117,9 @@ function prepareView(chain: readonly OriginatedPage[]) {
     : createKnowledgeVisibilitySnapshot(chain)
   let brief: ReturnType<typeof prepareKnowledgeBrief> | undefined
   const prepared = {
-    get brief() { return brief ??= prepareKnowledgeBrief(chain) },
+    get brief() {
+      return (brief ??= prepareKnowledgeBrief(chain))
+    },
     visibility,
     bytes: encodeKnowledgeVisibilitySnapshot(visibility),
   }
@@ -113,7 +127,12 @@ function prepareView(chain: readonly OriginatedPage[]) {
   return prepared
 }
 
-type FeedScope = { stores: RunScopedStores; runId: string; snapshot: string | undefined; generation: number }
+type FeedScope = {
+  stores: RunScopedStores
+  runId: string
+  snapshot: string | undefined
+  generation: number
+}
 const feedScopes = new WeakMap<KnowledgeFeedRouter, FeedScope>()
 const feedViews = new WeakMap<KnowledgeVisibilitySnapshot, ReturnType<typeof buildFeedView>>()
 
@@ -131,12 +150,19 @@ function citationSubjects(references: readonly string[]): string[] {
     try {
       const parsed = parseKnowledgeCitationReference(reference)
       subjects.add(citationSubject(parsed.pageId, parsed.origin))
-    } catch { /* Unaddressable citations remain ordinary page text. */ }
+    } catch {
+      /* Unaddressable citations remain ordinary page text. */
+    }
   }
   return [...subjects]
 }
 
-function publicationFor(origin: PageOrigin, page: KnowledgePage, pageDigest: string, authorId?: string): FeedPublication {
+function publicationFor(
+  origin: PageOrigin,
+  page: KnowledgePage,
+  pageDigest: string,
+  authorId?: string,
+): FeedPublication {
   const mentions = Array.isArray(page.frontmatter.mentions)
     ? page.frontmatter.mentions.filter((id): id is string => typeof id === 'string').slice(0, 32)
     : []
@@ -186,9 +212,29 @@ function feedView(chain: readonly OriginatedPage[], visibility: KnowledgeVisibil
 export async function openRunKnowledgeFeed(
   stores: RunScopedStores,
   runId: string,
-  options: Omit<KnowledgeFeedRouterOptions, 'tokenize'> = {},
+  options: Omit<KnowledgeFeedRouterOptions, 'tokenize' | 'loadPublication'> = {},
 ): Promise<KnowledgeFeedRouter> {
-  const router = new KnowledgeFeedRouter({ ...options, tokenize: tokenizeText })
+  // Share a simultaneous recovery read across classifier slots. Sources are loaded only for
+  // unresolved decisions and still have to match the exact committed revision.
+  const lookup = async () => {
+    const { chain } = await loadKnowledgeToolChain(stores, runId)
+    return feedView(chain, prepareView(chain).visibility).byKey
+  }
+  let reading: ReturnType<typeof lookup> | undefined
+  const router = new KnowledgeFeedRouter({
+    ...options,
+    tokenize: tokenizeText,
+    async loadPublication(edge) {
+      reading ??= lookup().finally(() => {
+        reading = undefined
+      })
+      const current = (await reading).get(edge.key)
+      if (current && feedVersionKey(current.entry.origin, current.pageDigest) === edge.revision) {
+        return publicationFor(current.entry.origin, current.entry.page, current.pageDigest)
+      }
+      return undefined
+    },
+  })
   const view = await loadKnowledgeToolChain(stores, runId)
   const { visibility } = prepareView(view.chain)
   router.reconcile(feedView(view.chain, visibility).publications)
@@ -207,9 +253,16 @@ const searchInput = z.object({
   kinds: z.array(z.string()).optional(),
 })
 const feedInput = searchInput.extend({
-  question: z.string().min(1).max(4000).optional().describe('Optional updated interest. Omit to use the current assignment in a routed feed.'),
+  question: z
+    .string()
+    .min(1)
+    .max(4000)
+    .optional()
+    .describe('Optional updated interest. Omit to use the current assignment in a routed feed.'),
   limit: z.int().min(1).max(20).optional(),
-  cursor: sha256DigestSchema.optional().describe('Pass the previous nextCursor after reviewing that batch. Omit for a new feed.'),
+  cursor: sha256DigestSchema
+    .optional()
+    .describe('Pass the previous nextCursor after reviewing that batch. Omit for a new feed.'),
 })
 const feedCursorSchema = z.strictObject({
   schema: z.literal('knowledge-feed-cursor.v1'),
@@ -226,7 +279,11 @@ function feedCursorPath(digest: string): string {
 async function readFeedCursor(root: string, digest: string, runId: string, actorId: string) {
   const { bytes } = await readRegularFileWithinRoot(root, feedCursorPath(digest))
   const state = feedCursorSchema.parse(JSON.parse(bytes.toString('utf8')))
-  if (canonicalCandidateDigest(state) !== digest || state.runId !== runId || state.actorId !== actorId) {
+  if (
+    canonicalCandidateDigest(state) !== digest ||
+    state.runId !== runId ||
+    state.actorId !== actorId
+  ) {
     throw new Error('Knowledge feed cursor identity or actor scope mismatch')
   }
   return state.seen
@@ -309,21 +366,44 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         seen = new Set()
       } else {
         const visible = feedView(view.chain, prepared.visibility).versions
-        const previous = input.cursor ? await readFeedCursor(root, input.cursor, runId, actorId) : []
+        const previous = input.cursor
+          ? await readFeedCursor(root, input.cursor, runId, actorId)
+          : []
         seen = new Set(previous.filter((key) => visible.has(key)))
       }
     }
     const brief = routed
-      ? routedFeedBrief(router!, options.actorId!, question, input, view.chain, prepared.visibility, scope!, generation, seen!)
-      : prepared.brief(question, {
-      ...options.brief,
-      ...(feed ? { limit: input.limit ?? 8, maxChars: Math.min(options.brief?.maxChars ?? 8000, 8000) } : input.limit === undefined ? {} : { limit: input.limit }),
-      ...(input.excludeInvalidated === undefined
-        ? {}
-        : { excludeInvalidated: input.excludeInvalidated }),
-      ...(input.tags === undefined ? {} : { tags: input.tags }),
-      ...(input.kinds === undefined ? {} : { kinds: input.kinds }),
-    }, seen)
+      ? routedFeedBrief(
+          router!,
+          options.actorId!,
+          question,
+          input,
+          view.chain,
+          prepared.visibility,
+          scope!,
+          generation,
+          seen!,
+        )
+      : prepared.brief(
+          question,
+          {
+            ...options.brief,
+            ...(feed
+              ? {
+                  limit: input.limit ?? 8,
+                  maxChars: Math.min(options.brief?.maxChars ?? 8000, 8000),
+                }
+              : input.limit === undefined
+                ? {}
+                : { limit: input.limit }),
+            ...(input.excludeInvalidated === undefined
+              ? {}
+              : { excludeInvalidated: input.excludeInvalidated }),
+            ...(input.tags === undefined ? {} : { tags: input.tags }),
+            ...(input.kinds === undefined ? {} : { kinds: input.kinds }),
+          },
+          seen,
+        )
     const visibility = prepared.visibility
     const persisting = performance.now()
     const visibilityArtifact = options.recordRetrieval
@@ -342,17 +422,39 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
       visibility,
       ...(visibilityArtifact ? { visibilityArtifact } : {}),
       results: brief.results,
-      ...(feed ? { attributes: { surface: 'knowledge_feed', inputCursor: input.cursor ?? null, policy: routed ? 'publication-routing-v1' : 'pull-cursor-v1' } } : {}),
+      ...(feed
+        ? {
+            attributes: {
+              surface: 'knowledge_feed',
+              inputCursor: input.cursor ?? null,
+              policy: routed ? router!.policyId : 'pull-cursor-v1',
+            },
+          }
+        : {}),
       createdAt: options.now?.(),
     })
     await options.recordRetrieval?.(receipt)
-    const edges = receipt.results.map(result => ({ key: feedKey(result.origin, result.path), revision: feedVersionKey(result.origin, result.pageDigest) }))
-    const nextCursor = durable ? receipt.receiptDigest : seen === undefined ? undefined : await persistFeedCursor(root, {
-      schema: 'knowledge-feed-cursor.v1',
-      runId,
-      actorId: actorId!,
-      seen: [...new Set([...seen, ...receipt.results.map((result) => feedVersionKey(result.origin, result.pageDigest))])].sort(),
-    })
+    const edges = receipt.results.map((result) => ({
+      key: feedKey(result.origin, result.path),
+      revision: feedVersionKey(result.origin, result.pageDigest),
+    }))
+    const nextCursor = durable
+      ? receipt.receiptDigest
+      : seen === undefined
+        ? undefined
+        : await persistFeedCursor(root, {
+            schema: 'knowledge-feed-cursor.v1',
+            runId,
+            actorId: actorId!,
+            seen: [
+              ...new Set([
+                ...seen,
+                ...receipt.results.map((result) =>
+                  feedVersionKey(result.origin, result.pageDigest),
+                ),
+              ]),
+            ].sort(),
+          })
     if (durable) router!.offerCursor(options.actorId!, nextCursor!, edges)
     else if (routed) router!.offered(options.actorId!, edges)
     else if (router && interest !== undefined) router.observe(options.actorId!, edges)
@@ -396,7 +498,9 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         const digestOf = isKnowledgeToolChain(chain) ? immutablePageDigest : knowledgePageDigest
         if (router && interest !== undefined && resolution.resolved) {
           const { origin, page } = resolution.resolved
-          router.observe(options.actorId!, [{ key: feedKey(origin, page.path), revision: feedVersionKey(origin, digestOf(page)) }])
+          router.observe(options.actorId!, [
+            { key: feedKey(origin, page.path), revision: feedVersionKey(origin, digestOf(page)) },
+          ])
         }
         return {
           status: resolution.status,
@@ -442,11 +546,19 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         const holder = `knowledge_record by ${options.actorId ?? 'an unnamed actor'} of ${paths.slice(0, 3).join(', ')}${paths.length > 3 ? ` and ${paths.length - 3} more` : ''}`
         // Derive identities before the transaction from the bytes it will commit. A
         // read after commit could identify a later writer's version of the same page.
-        const writtenPages = new Map(parsed.blocks.map(({ path, content }) => {
-          const page = knowledgePageFromMarkdown(path, toUSVString(knowledgeWriteContent(content)), pagesDirectory)
-          return [path, { page, pageDigest: knowledgePageDigest(page) }] as const
-        }))
-        const pageDigests = Object.fromEntries([...writtenPages].map(([path, value]) => [path, value.pageDigest]))
+        const writtenPages = new Map(
+          parsed.blocks.map(({ path, content }) => {
+            const page = knowledgePageFromMarkdown(
+              path,
+              toUSVString(knowledgeWriteContent(content)),
+              pagesDirectory,
+            )
+            return [path, { page, pageDigest: knowledgePageDigest(page) }] as const
+          }),
+        )
+        const pageDigests = Object.fromEntries(
+          [...writtenPages].map(([path, value]) => [path, value.pageDigest]),
+        )
         const { value, timing } = await measureKnowledgeMutation(() =>
           withKnowledgeMutationLabel(holder, () =>
             applyParsedKnowledgeProposal(stores.storePath(runId), parsed, pagesDirectory, {
@@ -464,14 +576,19 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           scope.generation++
           scope.snapshot = undefined
           try {
-            router.publishMany(value.written.filter(path => !path.endsWith('.b64')).map(path => {
-              const written = writtenPages.get(path)!
-              return publicationFor('here', written.page, written.pageDigest, options.actorId)
-            }))
+            router.publishMany(
+              value.written
+                .filter((path) => !path.endsWith('.b64'))
+                .map((path) => {
+                  const written = writtenPages.get(path)!
+                  return publicationFor('here', written.page, written.pageDigest, options.actorId)
+                }),
+            )
             for (const path of parsed.deletes) router.remove(feedKey('here', path))
           } catch {
             // Knowledge remains committed even if its optional routing projection fails.
-            feedWarning = 'Discovery routing failed after commit; the page is retained and available to search. Recover the feed projection before relying on delivery.'
+            feedWarning =
+              'Discovery routing failed after commit; the page is retained and available to search. Recover the feed projection before relying on delivery.'
           }
         }
         return {
@@ -543,10 +660,17 @@ function routedFeedBrief(
   const limit = input.limit ?? 8
   for (const item of router.peek(actorId, 1024)) {
     const current = view.byKey.get(item.key)
-    if (!current || item.revision !== feedVersionKey(current.entry.origin, current.pageDigest)) continue
+    if (!current || item.revision !== feedVersionKey(current.entry.origin, current.pageDigest))
+      continue
     const { page, origin } = current.entry
     if (seen.has(item.revision)) continue
-    if (page.invalidation && input.excludeInvalidated !== false && item.reason !== 'addressed' && item.reason !== 'counterevidence') continue
+    if (
+      page.invalidation &&
+      input.excludeInvalidated !== false &&
+      item.reason !== 'addressed' &&
+      item.reason !== 'counterevidence'
+    )
+      continue
     if (input.tags && !page.tags.some((tag) => input.tags!.includes(tag))) continue
     if (input.kinds && !input.kinds.includes(String(page.frontmatter.kind))) continue
     const citationId = formatKnowledgeCitationReference({ pageId: page.id, origin })
@@ -558,7 +682,16 @@ function routedFeedBrief(
     if (size + line.length + 1 > 8000) continue
     const rank = results.length + 1
     const rankScore = 1 / (60 + rank)
-    results.push({ page, origin, rank, score: rankScore, rrfScore: rankScore, normalizedScore: item.score / 2, snippet, reasons: [`feed:${item.reason}`, ...(page.invalidation ? ['invalidated'] : [])] })
+    results.push({
+      page,
+      origin,
+      rank,
+      score: rankScore,
+      rrfScore: rankScore,
+      normalizedScore: item.score / 2,
+      snippet,
+      reasons: [`feed:${item.reason}`, ...(page.invalidation ? ['invalidated'] : [])],
+    })
     citationIds.push(citationId)
     lines.push(line)
     size += line.length + 1
@@ -566,8 +699,15 @@ function routedFeedBrief(
   }
   return {
     question,
-    retrieverId: 'publication-routing-v1',
-    retrieverConfigDigest: canonicalCandidateDigest({ policy: 'publication-routing-v1', limit, cursor: input.cursor ?? null, excludeInvalidated: input.excludeInvalidated ?? true, tags: input.tags ?? null, kinds: input.kinds ?? null }),
+    retrieverId: router.policyId,
+    retrieverConfigDigest: canonicalCandidateDigest({
+      policy: router.policyId,
+      limit,
+      cursor: input.cursor ?? null,
+      excludeInvalidated: input.excludeInvalidated ?? true,
+      tags: input.tags ?? null,
+      kinds: input.kinds ?? null,
+    }),
     text: lines.join('\n'),
     citationIds,
     results,
