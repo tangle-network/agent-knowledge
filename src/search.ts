@@ -224,14 +224,13 @@ function rankByGraph(
   // would let a weak lexical hit tie a strong one in the fusion.
   const lexicalOrder = new Map(lexicalRanked.map((page, position) => [page, position]))
   const lexicalPosition = (page: KnowledgePage) => lexicalOrder.get(page) ?? lexicalRanked.length
+  const seedSources = new Set(lexicalRanked.flatMap((page) => page.sourceIds))
   return pages
     .map((page) => ({
       page,
       score:
         page.outLinks.filter((link) => seeds.has(link)).length +
-        page.sourceIds.filter((source) =>
-          lexicalRanked.some((seed) => seed.sourceIds.includes(source)),
-        ).length,
+        page.sourceIds.filter((source) => seedSources.has(source)).length,
     }))
     .filter((item) => item.score > 0)
     .sort(
