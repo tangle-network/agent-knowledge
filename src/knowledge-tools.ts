@@ -121,6 +121,21 @@ function feedKey(origin: string, path: string): string {
   return JSON.stringify([origin, path])
 }
 
+function citationSubject(pageId: string, origin?: PageOrigin): string {
+  return JSON.stringify(['citation', origin ?? null, pageId])
+}
+
+function citationSubjects(references: readonly string[]): string[] {
+  const subjects = new Set<string>()
+  for (const reference of references) {
+    try {
+      const parsed = parseKnowledgeCitationReference(reference)
+      subjects.add(citationSubject(parsed.pageId, parsed.origin))
+    } catch { /* Unaddressable citations remain ordinary page text. */ }
+  }
+  return [...subjects]
+}
+
 function publicationFor(origin: PageOrigin, page: KnowledgePage, pageDigest: string, authorId?: string): FeedPublication {
   const mentions = Array.isArray(page.frontmatter.mentions)
     ? page.frontmatter.mentions.filter((id): id is string => typeof id === 'string').slice(0, 32)
@@ -131,6 +146,10 @@ function publicationFor(origin: PageOrigin, page: KnowledgePage, pageDigest: str
     text: [page.title, page.path, ...page.tags, page.text.slice(0, 3500)].join('\n'),
     ...(authorId === undefined ? {} : { authorId }),
     recipients: mentions,
+    // Bare citation aliases are advisory matches within this authorized run, never evidence resolution.
+    subjects: [citationSubject(page.id, origin), citationSubject(page.id)],
+    dependencies: citationSubjects(page.cites ?? []),
+    contradictions: citationSubjects(page.contradicts ?? []),
     invalidated: page.invalidation !== undefined,
   }
 }
@@ -272,6 +291,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
       interest = [options.feedContext, input.question].join('\n').slice(0, 4000)
       router!.register(options.actorId!, interest)
     }
+    const durable = routed && router!.durableCursors
     const question = (routed ? interest : input.question)?.trim()
     if (!question) throw new Error('A query is required without a host-bound discovery feed')
     const generation = scope?.generation
@@ -284,9 +304,14 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
     let seen: Set<string> | undefined
     if (feed) {
       if (!actorId?.trim()) throw new Error('Knowledge feed requires a host-bound actorId')
-      const visible = feedView(view.chain, prepared.visibility).versions
-      const previous = input.cursor ? await readFeedCursor(root, input.cursor, runId, actorId) : []
-      seen = new Set(previous.filter((key) => visible.has(key)))
+      if (durable) {
+        if (input.cursor) router!.acknowledgeCursor(actorId, input.cursor)
+        seen = new Set()
+      } else {
+        const visible = feedView(view.chain, prepared.visibility).versions
+        const previous = input.cursor ? await readFeedCursor(root, input.cursor, runId, actorId) : []
+        seen = new Set(previous.filter((key) => visible.has(key)))
+      }
     }
     const brief = routed
       ? routedFeedBrief(router!, options.actorId!, question, input, view.chain, prepared.visibility, scope!, generation, seen!)
@@ -321,13 +346,16 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
       createdAt: options.now?.(),
     })
     await options.recordRetrieval?.(receipt)
-    const nextCursor = seen === undefined ? undefined : await persistFeedCursor(root, {
+    const edges = receipt.results.map(result => ({ key: feedKey(result.origin, result.path), revision: feedVersionKey(result.origin, result.pageDigest) }))
+    const nextCursor = durable ? receipt.receiptDigest : seen === undefined ? undefined : await persistFeedCursor(root, {
       schema: 'knowledge-feed-cursor.v1',
       runId,
       actorId: actorId!,
       seen: [...new Set([...seen, ...receipt.results.map((result) => feedVersionKey(result.origin, result.pageDigest))])].sort(),
     })
-    if (routed) router!.offered(options.actorId!, receipt.results.map(result => ({ key: feedKey(result.origin, result.path), revision: feedVersionKey(result.origin, result.pageDigest) })))
+    if (durable) router!.offerCursor(options.actorId!, nextCursor!, edges)
+    else if (routed) router!.offered(options.actorId!, edges)
+    else if (router && interest !== undefined) router.observe(options.actorId!, edges)
     return {
       text: brief.text,
       citationIds: brief.citationIds,
@@ -366,6 +394,10 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           parseKnowledgeCitationReference(input.pageId),
         )
         const digestOf = isKnowledgeToolChain(chain) ? immutablePageDigest : knowledgePageDigest
+        if (router && interest !== undefined && resolution.resolved) {
+          const { origin, page } = resolution.resolved
+          router.observe(options.actorId!, [{ key: feedKey(origin, page.path), revision: feedVersionKey(origin, digestOf(page)) }])
+        }
         return {
           status: resolution.status,
           page:
@@ -432,14 +464,14 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           scope.generation++
           scope.snapshot = undefined
           try {
-            for (const path of value.written) {
+            router.publishMany(value.written.filter(path => !path.endsWith('.b64')).map(path => {
               const written = writtenPages.get(path)!
-              if (!path.endsWith('.b64')) router.publish(publicationFor('here', written.page, written.pageDigest, options.actorId))
-            }
+              return publicationFor('here', written.page, written.pageDigest, options.actorId)
+            }))
             for (const path of parsed.deletes) router.remove(feedKey('here', path))
           } catch {
-            // The durable write succeeded; the derived projection is reconciled on the next read.
-            feedWarning = 'Discovery routing failed after commit; the page is retained and available to search.'
+            // Knowledge remains committed even if its optional routing projection fails.
+            feedWarning = 'Discovery routing failed after commit; the page is retained and available to search. Recover the feed projection before relying on delivery.'
           }
         }
         return {
@@ -514,7 +546,7 @@ function routedFeedBrief(
     if (!current || item.revision !== feedVersionKey(current.entry.origin, current.pageDigest)) continue
     const { page, origin } = current.entry
     if (seen.has(item.revision)) continue
-    if (page.invalidation && input.excludeInvalidated !== false && item.reason !== 'addressed') continue
+    if (page.invalidation && input.excludeInvalidated !== false && item.reason !== 'addressed' && item.reason !== 'counterevidence') continue
     if (input.tags && !page.tags.some((tag) => input.tags!.includes(tag))) continue
     if (input.kinds && !input.kinds.includes(String(page.frontmatter.kind))) continue
     const citationId = formatKnowledgeCitationReference({ pageId: page.id, origin })
