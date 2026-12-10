@@ -174,6 +174,7 @@ function publicationFor(
     text: [page.title, page.path, ...page.tags, page.text.slice(0, 3500)].join('\n'),
     ...(authorId === undefined ? {} : { authorId }),
     recipients: mentions,
+    globalAlert: page.frontmatter.globalAlert === true,
     // Bare citation aliases are advisory matches within this authorized run, never evidence resolution.
     subjects: [citationSubject(page.id, origin), citationSubject(page.id)],
     dependencies: citationSubjects(page.cites ?? []),
@@ -739,7 +740,8 @@ function routedFeedBrief(
       page.invalidation &&
       input.excludeInvalidated !== false &&
       item.reason !== 'addressed' &&
-      item.reason !== 'counterevidence'
+      item.reason !== 'counterevidence' &&
+      item.reason !== 'global-alert'
     )
       continue
     if (input.tags && !page.tags.some((tag) => input.tags!.includes(tag))) continue

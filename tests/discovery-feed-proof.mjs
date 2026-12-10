@@ -122,30 +122,106 @@ for (const n of [128, 256, 512, 1000]) {
   assert.equal(Array.from({ length: 256 }, (_, i) => r.peek(actor(i))).flat().length, 48)
 }
 
-// Wide but non-ubiquitous relevance survives. Disjoint vocabulary and truly global
-// relevance are explicit limitations of the deterministic policy, not false success.
+// Explicit alerts require a host-authorized writer. Read each outcome through the same inbox.
 {
-  const r = new KnowledgeFeedRouter({ tokenize })
-  for (let i = 0; i < 128; i++)
-    r.register(actor(i), 'shared project ' + (i < 64 ? 'storage' : 'network') + ' task' + i)
-  for (const [key, text] of [
-    ['global', 'shared project urgent'],
-    ['semantic', 'disk persistence is broken'],
-    ['broad', 'storage is broken'],
-  ])
-    r.publish(post(key, key + '1', text, 'outside'))
-  const count = (key) =>
-    Array.from({ length: 128 }, (_, i) => r.peek(actor(i)))
-      .flat()
-      .filter((x) => x.key === key).length
-  assert.equal(count('broad'), 64)
-  assert.equal(count('global'), 0)
-  assert.equal(count('semantic'), 0)
+  const readers = Array.from({ length: 128 }, (_, i) => actor(i))
+  const r = new KnowledgeFeedRouter({
+    tokenize,
+    allowGlobalAlert: (p) => p.authorId === 'director',
+  })
+  for (const id of readers)
+    r.register(id, 'shared project ' + (Number(id.slice(1)) < 64 ? 'storage' : 'network'))
+  r.register('director', 'shared project')
+  r.publish(post('common', 'common1', 'shared project', 'director'))
+  r.publish(post('forged', 'forged1', 'opaque', 'peer', { globalAlert: true }))
+  r.publish(post('global', 'global1', 'opaque', 'director', { globalAlert: true }))
+  r.publish(post('broad', 'broad1', 'storage', 'peer'))
+  const detected = (key) =>
+    readers.filter((id) => r.peek(id).some((item) => item.key === key)).length
+  assert.equal(detected('common'), 0)
+  assert.equal(detected('forged'), 0)
+  assert.equal(detected('broad'), 64)
+  assert.equal(detected('global'), 128)
+  assert.equal(
+    r.peek('director').some((item) => item.key === 'global'),
+    false,
+  )
+  r.register('late', 'orthogonal')
+  assert.equal(r.nudge('late').urgent, 1)
+  const [item] = r.peek('late')
+  assert.equal(item.reason, 'global-alert')
+  r.acknowledge('late', new Set([item.revision]))
+  assert.deepEqual(r.peek('late'), [])
+  r.remove('global')
+  assert.equal(detected('global'), 0)
   console.log(
     JSON.stringify({
-      broadRecipients: count('broad'),
-      knownGlobalMiss: count('global') === 0,
-      knownSemanticMiss: count('semantic') === 0,
+      globalAlert: {
+        eligible: 128,
+        delivered: 128,
+        misses: 0,
+        forgedOffers: 0,
+        unflaggedOffers: 0,
+      },
+      lexicalAudience: { eligible: 64, delivered: 64 },
+    }),
+  )
+}
+
+// Gold relevance uses an independently supplied synonym label. Each new report explores at most
+// two recipients. Count every omitted positive in the denominator, including plausible misses.
+{
+  const labelled = new Set(['a0', 'a3', 'a4', 'a7'])
+  const readers = Array.from({ length: 8 }, (_, i) => actor(i))
+  const batches = []
+  const lexical = new KnowledgeFeedRouter({ tokenize })
+  const routed = new KnowledgeFeedRouter({
+    tokenize,
+    classify: async (p, candidates) => {
+      batches.push(candidates.map((c) => c.actorId))
+      return Object.fromEntries(
+        candidates.map((c) => [
+          c.actorId,
+          p.text.includes('platter') && c.context.includes('database') ? 1 : 0,
+        ]),
+      )
+    },
+  })
+  for (const r of [lexical, routed]) {
+    for (const id of readers)
+      r.register(id, labelled.has(id) ? 'database persistence' : 'observational astronomy')
+    for (let i = 0; i < 4; i++)
+      r.publish(post('field' + i, 'field-v' + i, 'platter journal corruption', 'publisher'))
+  }
+  await new Promise((resolve) => setImmediate(resolve))
+  const counts = (router) => {
+    let tp = 0,
+      fp = 0,
+      fn = 0,
+      tn = 0
+    for (const id of readers)
+      for (let i = 0; i < 4; i++) {
+        const offered = router.peek(id).some((item) => item.key === 'field' + i)
+        if (labelled.has(id)) {
+          if (offered) tp++
+          else fn++
+        } else if (offered) fp++
+        else tn++
+      }
+    return { tp, fp, fn, tn }
+  }
+  assert.deepEqual(counts(lexical), { tp: 0, fp: 0, fn: 16, tn: 16 })
+  assert.deepEqual(counts(routed), { tp: 4, fp: 0, fn: 12, tn: 16 })
+  assert.ok(batches.every((batch) => batch.length <= 2))
+  assert.deepEqual(new Set(batches.flat()), new Set(readers))
+  console.log(
+    JSON.stringify({
+      semanticOnly: {
+        opportunities: 32,
+        lexical: counts(lexical),
+        withClassifier: counts(routed),
+        sampledPairs: batches.flat().length,
+      },
     }),
   )
 }

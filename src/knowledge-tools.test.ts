@@ -71,7 +71,9 @@ async function writePage(storeRoot: string, id: string, body: string) {
 
 describe('createKnowledgeTools', () => {
   it('routes committed writes to scoped agent inboxes, without requiring a query or copying the receipt into model context', async () => {
-    const router = await openRunKnowledgeFeed(stores, 'run-a')
+    const router = await openRunKnowledgeFeed(stores, 'run-a', {
+      allowGlobalAlert: (publication) => publication.authorId === 'director',
+    })
     const bind = (actorId: string, feedContext?: string) =>
       new Map(
         createKnowledgeTools({
@@ -125,6 +127,29 @@ describe('createKnowledgeTools', () => {
     const latest = await invoke(reader, 'knowledge_feed', { cursor: first.nextCursor })
     expect(latest.citationIds).toEqual(['here::discovery'])
     expect(recorded.at(-1)?.results[0]?.pageDigest).toBe(revised.pageDigest)
+
+    const director = bind('director', 'calculus')
+    const biologist = bind('biologist', 'photosynthesis')
+    const advisory = (id: string, flag: boolean) => ({
+      proposal: {
+        path: `knowledge/${id}.md`,
+        content: `---\nid: ${id}\nauthorId: director\nglobalAlert: ${flag}\n---\n# Correction\nThe calibration changed.`,
+      },
+    })
+    await invoke(publisher, 'knowledge_record', advisory('forged', true))
+    await invoke(director, 'knowledge_record', advisory('ordinary', false))
+    expect((await invoke(biologist, 'knowledge_feed', {})).citationIds).toEqual([])
+    await invoke(director, 'knowledge_record', advisory('correction', true))
+    const alert = await invoke(biologist, 'knowledge_feed', {})
+    expect(alert.citationIds).toEqual(['here::correction'])
+    expect(recorded.at(-1)?.results[0]?.reasons).toContain('feed:global-alert')
+    expect((await invoke(director, 'knowledge_feed', {})).citationIds).toEqual([])
+    expect(
+      (await invoke(biologist, 'knowledge_feed', { cursor: alert.nextCursor })).citationIds,
+    ).toEqual([])
+    expect((await invoke(bind('newcomer', 'geology'), 'knowledge_feed', {})).citationIds).toEqual([
+      'here::correction',
+    ])
   })
 
   it('feeds new and revised discoveries to independent actors with durable replayable cursors', async () => {

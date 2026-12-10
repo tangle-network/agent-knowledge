@@ -6,6 +6,8 @@ export interface FeedPublication {
   readonly authorId?: string
   /** Explicit addressing is advisory, never supervisor authority. */
   readonly recipients?: readonly string[]
+  /** Requested by the source; only a host policy can admit a team-wide alert. */
+  readonly globalAlert?: boolean
   readonly invalidated?: boolean
   /** Exact evidence subjects, and subjects cited or challenged by this revision. */
   readonly subjects?: readonly string[]
@@ -24,6 +26,7 @@ export interface RoutedFeedItem {
   readonly revision: string
   readonly score: number
   readonly reason:
+    | 'global-alert'
     | 'broadcast'
     | 'interest'
     | 'classified'
@@ -38,7 +41,14 @@ export type FeedEdge = Pick<RoutedFeedItem, 'key' | 'revision'> & Pick<FeedPubli
 export type FeedLedgerChange =
   | { kind: 'context'; actorId: string; context: string }
   | { kind: 'offline'; actorId: string; sequence: number }
-  | { kind: 'publication'; key: string; revision: string; sequence: number }
+  | {
+      kind: 'publication'
+      key: string
+      revision: string
+      sequence: number
+      globalAlert?: true
+      authorId?: string
+    }
   | { kind: 'queue' | 'classify'; actorId: string; item: RoutedFeedItem }
   | { kind: 'classified'; actorId: string; key: string; revision: string }
   | { kind: 'drop'; actorId: string; key: string; revision: string }
@@ -72,6 +82,8 @@ export interface KnowledgeFeedLedger {
 export interface KnowledgeFeedRouterOptions {
   /** Explicit comparison control using the same publication, cursor and acknowledgement path. */
   readonly broadcast?: boolean
+  /** Applied only at the committing host, to an explicit request from its bound writer. */
+  readonly allowGlobalAlert?: (publication: FeedPublication) => boolean
   /** Immutable policy identity retained by the consumer's retrieval receipts. */
   readonly policyId?: string
   readonly ledger?: KnowledgeFeedLedger
@@ -104,6 +116,7 @@ interface Recipient {
   queue: Map<string, RoutedFeedItem>
   arrivals: Set<string>
   backfillAfter?: number
+  lastGlobal: number
   lastNudge: number
   reviewedKeys: Set<string>
   acknowledged: Set<string>
@@ -160,6 +173,10 @@ function remove(index: Map<string, Set<string>>, key: string, value: string): vo
 export class KnowledgeFeedRouter {
   readonly #options: KnowledgeFeedRouterOptions
   readonly #recipients = new Map<string, Recipient>()
+  // With a ledger, its indexed publication row owns each global alert. The in-memory
+  // board keeps the same single reference per alert rather than one per actor.
+  readonly #globalItems = new Map<string, RoutedFeedItem>()
+  #lastGlobal = 0
   readonly #posts = new Map<string, PublicationState>()
   readonly #interests = new Map<string, Set<string>>()
   readonly #terms = new Map<string, Set<string>>()
@@ -267,6 +284,7 @@ export class KnowledgeFeedRouter {
       backfillAfter: retained?.after ?? 0,
       arrivals: new Set(),
       lastNudge: -Infinity,
+      lastGlobal: 0,
       reviewedKeys: previous?.reviewedKeys ?? new Set(),
       acknowledged: previous?.acknowledged ?? new Set(),
     }
@@ -274,6 +292,10 @@ export class KnowledgeFeedRouter {
     for (const term of actor.terms) add(this.#interests, term, actorId)
     // Preserve previously admitted semantic-only routes across a controller restart.
     for (const item of retained?.items ?? []) {
+      if (item.reason === 'global-alert') {
+        actor.arrivals.add(item.revision)
+        continue
+      }
       if (this.#options.ledger?.publicationSequence(item.key, item.revision) !== undefined)
         this.#admit(actorId, item)
       else this.#record({ kind: 'drop', actorId, key: item.key, revision: item.revision })
@@ -324,6 +346,7 @@ export class KnowledgeFeedRouter {
     for (const key of seed) {
       const post = this.#posts.get(key)!
       if (
+        post.publication.globalAlert ||
         post.publication.authorId === actorId ||
         (retained && post.sequence <= retained.after && !post.priorities?.has(actorId))
       )
@@ -360,6 +383,7 @@ export class KnowledgeFeedRouter {
   }
 
   #remove(key: string): void {
+    this.#globalItems.delete(key)
     const post = this.#posts.get(key)
     if (!post) {
       this.#record({ kind: 'remove', key })
@@ -415,12 +439,32 @@ export class KnowledgeFeedRouter {
     }
     if (previous || retainedSequence === undefined) this.remove(publication.key)
     const sequence = retainedSequence ?? ++this.#sequence
-    this.#record({
-      kind: 'publication',
-      key: publication.key,
-      revision: publication.revision,
-      sequence,
-    })
+    const global =
+      retainedSequence === undefined &&
+      publication.globalAlert === true &&
+      !!publication.authorId?.trim() &&
+      this.#options.allowGlobalAlert?.(publication) === true
+    if (retainedSequence === undefined) {
+      this.#record({
+        kind: 'publication',
+        key: publication.key,
+        revision: publication.revision,
+        sequence,
+        ...(publication.authorId ? { authorId: publication.authorId } : {}),
+        ...(global ? { globalAlert: true } : {}),
+      })
+    }
+    if (global) {
+      this.#lastGlobal = sequence
+      if (!this.#options.ledger)
+        this.#globalItems.set(publication.key, {
+          key: publication.key,
+          revision: publication.revision,
+          score: 2,
+          reason: 'global-alert',
+          sequence,
+        })
+    }
     const priorities = new Map<string, { score: number; reason: RoutedFeedItem['reason'] }>()
     for (const actorId of publication.recipients ?? [])
       priorities.set(actorId, { score: 2, reason: 'addressed' })
@@ -450,6 +494,7 @@ export class KnowledgeFeedRouter {
       authorId: compact.authorId,
       subjects: compact.subjects,
       invalidated: compact.invalidated,
+      globalAlert: global,
     }
     const post: PublicationState = {
       publication: reference,
@@ -463,6 +508,7 @@ export class KnowledgeFeedRouter {
     }
     this.#posts.set(publication.key, post)
     this.#stats.published++
+    if (global) return
     for (const term of post.terms) add(this.#terms, term, publication.key)
     for (const [actorId, priority] of priorities) {
       add(this.#addressed, actorId, publication.key)
@@ -502,9 +548,12 @@ export class KnowledgeFeedRouter {
     this.#stats.candidatePairs += candidates.length
     const selected = candidates
     // A small semantic exploration lane can catch disjoint-vocabulary matches.
-    if (this.#options.classify && this.#recipients.size > 1) {
+    if (this.#options.classify && this.#recipients.size) {
       const selectedIds = new Set(selected.map((candidate) => candidate.actorId))
-      for (let i = 0; i < Math.min(2, this.#recipients.size); i++) {
+      let sampled = 0
+      // Overlap with the lexical shortlist and the publisher should not consume our two
+      // exploration slots. Bound lookup as well as inference even in a dense audience.
+      for (let i = 0; sampled < 2 && i < Math.min(8, this.#recipients.size); i++) {
         this.#exploration ??= this.#recipients.keys()
         let next = this.#exploration.next()
         if (next.done) {
@@ -518,6 +567,7 @@ export class KnowledgeFeedRouter {
         const actor = this.#recipients.get(actorId)!
         selected.push({ actorId, context: actor.context, generation: actor.generation, score: 0 })
         selectedIds.add(actorId)
+        sampled++
       }
     }
     this.#stats.shortlistedPairs += selected.length
@@ -803,7 +853,15 @@ export class KnowledgeFeedRouter {
     if (this.#options.ledger) {
       return this.#options.ledger.pending(actorId, actor.context, count)?.items ?? []
     }
-    return [...actor.queue.values()].sort(compare).slice(0, count)
+    const candidates = [...actor.queue.values()]
+    for (const item of this.#globalItems.values()) {
+      if (
+        !actor.acknowledged.has(item.revision) &&
+        this.#posts.get(item.key)?.publication.authorId !== actorId
+      )
+        candidates.push(item)
+    }
+    return candidates.sort(compare).slice(0, count)
   }
 
   #rememberExposure(
@@ -844,6 +902,8 @@ export class KnowledgeFeedRouter {
       actor.arrivals.delete(item.revision)
       this.#rememberExposure(actorId, actor, item.key, item.revision, item.subjects)
       const current = this.#posts.get(item.key)
+      if (current?.sequence === this.#lastGlobal && current.publication.revision === item.revision)
+        actor.lastGlobal = this.#lastGlobal
       if (current?.publication.invalidated && current.publication.revision !== item.revision) {
         this.#enqueue(actorId, current, 2, 'addressed')
       }
@@ -902,14 +962,27 @@ export class KnowledgeFeedRouter {
   nudge(actorId: string): { count: number; urgent: number } | undefined {
     this.#healthy()
     const actor = this.#recipients.get(actorId)
-    if (!actor || !actor.arrivals.size || !actor.queue.size) return undefined
+    if (!actor || (!actor.arrivals.size && actor.lastGlobal >= this.#lastGlobal)) return undefined
+    const pending = this.peek(actorId, this.#queueLimit)
+    if (
+      !pending.some(
+        (item) =>
+          actor.arrivals.has(item.revision) ||
+          (item.reason === 'global-alert' && item.sequence > actor.lastGlobal),
+      )
+    ) {
+      actor.lastGlobal = this.#lastGlobal
+      actor.arrivals.clear()
+      return undefined
+    }
     const now = this.#options.now?.() ?? Date.now()
-    const urgent = [...actor.queue.values()].filter((item) => item.score >= URGENT).length
+    const urgent = pending.filter((item) => item.score >= URGENT).length
     if (now - actor.lastNudge < (urgent ? 15_000 : 60_000)) return undefined
     actor.lastNudge = now
+    actor.lastGlobal = this.#lastGlobal
     actor.arrivals.clear()
     this.#stats.nudges++
-    return { count: actor.queue.size, urgent }
+    return { count: pending.length, urgent }
   }
 
   stats() {
