@@ -482,18 +482,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
       },
     ),
   ]
-  if (!router || interest === undefined) return tools
-  // A tiny advisory on existing successful Knowledge calls; do not mutate the result
-  // of the feed itself or require an additional polling call just to discover new items.
-  return tools.map((entry): ToolDefinition => entry.name === 'knowledge_feed' ? entry : {
-    ...entry,
-    async handler(input, context) {
-      const result = await entry.handler(input, context)
-      const hint = router.nudge(options.actorId!)
-      if (!hint || !result || typeof result !== 'object' || Array.isArray(result)) return result
-      return { ...result, feedHint: `${hint.count} relevant unread discoveries (${hint.urgent} urgent). Read knowledge_feed at your next safe boundary.` }
-    },
-  })
+  return tools
 }
 
 /** Render only queued exact page revisions. A classifier's semantic match is not
