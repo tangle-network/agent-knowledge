@@ -7,6 +7,10 @@ export interface FeedPublication {
   /** Explicit addressing is advisory, never supervisor authority. */
   readonly recipients?: readonly string[]
   readonly invalidated?: boolean
+  /** Exact evidence subjects, and subjects cited or challenged by this revision. */
+  readonly subjects?: readonly string[]
+  readonly dependencies?: readonly string[]
+  readonly contradictions?: readonly string[]
 }
 
 export interface FeedCandidate {
@@ -19,11 +23,36 @@ export interface RoutedFeedItem {
   readonly key: string
   readonly revision: string
   readonly score: number
-  readonly reason: 'interest' | 'classified' | 'fallback' | 'addressed'
+  readonly reason: 'interest' | 'classified' | 'fallback' | 'addressed' | 'dependency' | 'counterevidence'
   readonly sequence: number
 }
 
+export type FeedEdge = Pick<RoutedFeedItem, 'key' | 'revision'>
+export type FeedLedgerChange =
+  | { kind: 'context'; actorId: string; context: string }
+  | { kind: 'offline'; actorId: string; sequence: number }
+  | { kind: 'publication'; key: string; revision: string; sequence: number }
+  | { kind: 'queue'; actorId: string; item: RoutedFeedItem }
+  | { kind: 'drop'; actorId: string; key: string; revision: string }
+  | { kind: 'remove'; key: string }
+  | { kind: 'expose'; actorId: string; subject: string }
+  | { kind: 'ack'; actorId: string; revision: string }
+  | { kind: 'offer'; actorId: string; cursor: string; items: readonly FeedEdge[] }
+
+/** Sparse durable metadata, not a second knowledge store. One controller owns the projection. */
+export interface KnowledgeFeedLedger {
+  readonly sequence: number
+  publicationSequence(key: string, revision: string): number | undefined
+  publications(): readonly string[]
+  pending(actorId: string, context: string): { items: readonly RoutedFeedItem[]; after: number } | undefined
+  acknowledged(actorId: string, revision: string): boolean
+  exposedTo(subject: string): readonly string[]
+  offer(actorId: string, cursor: string): readonly FeedEdge[]
+  apply(changes: readonly FeedLedgerChange[]): void
+}
+
 export interface KnowledgeFeedRouterOptions {
+  readonly ledger?: KnowledgeFeedLedger
   readonly tokenize: (text: string) => readonly string[]
   /** Optional, off-agent decision model. 0=ignore, 1=queue, 2=urgent. */
   readonly classify?: (
@@ -47,6 +76,7 @@ interface Recipient {
   arrivals: Set<string>
   lastNudge: number
   reviewedKeys: Set<string>
+  acknowledged: Set<string>
 }
 
 interface PublicationState {
@@ -54,6 +84,7 @@ interface PublicationState {
   terms: Set<string>
   sequence: number
   queuedFor: Set<string>
+  priorities: Map<string, { score: number; reason: RoutedFeedItem['reason'] }>
 }
 
 interface ScoredCandidate extends FeedCandidate {
@@ -105,6 +136,10 @@ export class KnowledgeFeedRouter {
   readonly #concurrency: number
   readonly #backlog: number
   readonly #timeout: number
+  #changes: FeedLedgerChange[] | undefined
+  #failure: Error | undefined
+  #closed = false
+  readonly #controllers = new Set<AbortController>()
   #sequence = 0
   #active = 0
   #exploration: IterableIterator<string> | undefined
@@ -112,11 +147,37 @@ export class KnowledgeFeedRouter {
 
   constructor(options: KnowledgeFeedRouterOptions) {
     this.#options = options
+    this.#sequence = options.ledger?.sequence ?? 0
     this.#classifierBatchSize = bounded(options.classifierBatchSize, 32, 1024)
     this.#queueLimit = bounded(options.queueLimit, 64, 1024)
     this.#concurrency = bounded(options.classifierConcurrency, 4, 64)
     this.#backlog = bounded(options.classifierBacklog, 16, 1024)
     this.#timeout = bounded(options.classifierTimeoutMs, 5000, 120_000)
+  }
+
+  #healthy(): void {
+    if (this.#closed) throw new Error('discovery feed is closed')
+    if (this.#failure) throw this.#failure
+  }
+
+  #batch<T>(fn: () => T): T {
+    this.#healthy()
+    if (!this.#options.ledger || this.#changes) return fn()
+    this.#changes = []
+    try {
+      const result = fn()
+      if (this.#changes.length) this.#options.ledger.apply(this.#changes)
+      return result
+    } catch (error) {
+      this.#failure = new Error('durable discovery feed projection failed; reopen from retained evidence', { cause: error })
+      throw this.#failure
+    } finally { this.#changes = undefined }
+  }
+
+  #record(change: FeedLedgerChange): void { this.#changes?.push(change) }
+
+  #exposedTo(subject: string): Set<string> {
+    return new Set([...(this.#reviewers.get(subject) ?? []), ...(this.#options.ledger?.exposedTo(subject) ?? [])])
   }
 
   #tokens(text: string): Set<string> {
@@ -125,40 +186,65 @@ export class KnowledgeFeedRouter {
 
   /** The host binds the actual task. Re-registration with the same task is a no-op. */
   register(actorId: string, context: string): void {
+    this.#batch(() => this.#register(actorId, context))
+  }
+
+  #register(actorId: string, context: string): void {
     const previous = this.#recipients.get(actorId)
     const compact = context.slice(0, 4000)
     if (previous?.context === compact) return
+    const retained = this.#options.ledger?.pending(actorId, compact)
+    this.#record({ kind: 'context', actorId, context: compact })
     if (previous) {
       for (const term of previous.terms) remove(this.#interests, term, actorId)
       for (const key of previous.queue.keys()) this.#posts.get(key)?.queuedFor.delete(actorId)
     }
-    const actor: Recipient = { context: compact, generation: ++this.#sequence, terms: this.#tokens(compact), queue: new Map(), arrivals: new Set(), lastNudge: -Infinity, reviewedKeys: previous?.reviewedKeys ?? new Set() }
+    const actor: Recipient = { context: compact, generation: ++this.#sequence, terms: this.#tokens(compact), queue: new Map(), arrivals: new Set(), lastNudge: -Infinity, reviewedKeys: previous?.reviewedKeys ?? new Set(), acknowledged: previous?.acknowledged ?? new Set() }
     this.#recipients.set(actorId, actor)
     for (const term of actor.terms) add(this.#interests, term, actorId)
+    // Preserve previously admitted semantic-only routes across a controller restart.
+    for (const item of retained?.items ?? []) {
+      const post = this.#posts.get(item.key)
+      if (post?.publication.revision === item.revision) this.#enqueue(actorId, post, item.score, item.reason)
+      else this.#record({ kind: 'drop', actorId, key: item.key, revision: item.revision })
+    }
     const seed = new Set(this.#addressed.get(actorId) ?? [])
-    for (const term of actor.terms) for (const key of this.#terms.get(term) ?? []) seed.add(key)
+    for (const term of actor.terms) {
+      const keys = this.#terms.get(term)
+      if (!keys || (this.#posts.size >= 64 && keys.size > this.#posts.size * 0.9)) continue
+      for (const key of keys) seed.add(key)
+    }
     // Seed from the current board, without replaying every historical event.
     for (const key of seed) {
       const post = this.#posts.get(key)!
-      if (post.publication.authorId === actorId) continue
+      if (post.publication.authorId === actorId || (retained && post.sequence <= retained.after && !post.priorities.has(actorId))) continue
       const addressed = post.publication.recipients?.includes(actorId) === true
-      const score = addressed ? 2 : this.#score(post, actor)
-      if (score >= NORMAL) this.#enqueue(actorId, post, score, addressed ? 'addressed' : 'interest')
+      const priority = post.priorities.get(actorId)
+      const score = priority?.score ?? (addressed ? 2 : this.#score(post, actor))
+      if (score >= NORMAL) this.#enqueue(actorId, post, score, priority?.reason ?? (addressed ? 'addressed' : 'interest'))
     }
   }
 
   unregister(actorId: string): void {
+    if (this.#closed || this.#failure) return
+    this.#batch(() => this.#unregister(actorId))
+  }
+
+  #unregister(actorId: string): void {
     const actor = this.#recipients.get(actorId)
     if (!actor) return
     for (const term of actor.terms) remove(this.#interests, term, actorId)
     for (const key of actor.queue.keys()) this.#posts.get(key)?.queuedFor.delete(actorId)
     for (const key of actor.reviewedKeys) remove(this.#reviewers, key, actorId)
     this.#recipients.delete(actorId)
+    this.#record({ kind: 'offline', actorId, sequence: this.#sequence })
   }
 
-  remove(key: string): void {
+  remove(key: string): void { this.#batch(() => this.#remove(key)) }
+
+  #remove(key: string): void {
     const post = this.#posts.get(key)
-    if (!post) return
+    if (!post) { this.#record({ kind: 'remove', key }); return }
     for (const actorId of post.queuedFor) {
       const actor = this.#recipients.get(actorId)
       actor?.queue.delete(key)
@@ -167,30 +253,51 @@ export class KnowledgeFeedRouter {
     for (const term of post.terms) remove(this.#terms, term, key)
     for (const actorId of post.publication.recipients ?? []) remove(this.#addressed, actorId, key)
     this.#posts.delete(key)
+    this.#record({ kind: 'remove', key })
   }
 
   /** Reconstruct a projection from authoritative current pages; never resurrect removed revisions. */
   reconcile(publications: readonly FeedPublication[]): void {
+    this.#batch(() => this.#reconcile(publications))
+  }
+
+  #reconcile(publications: readonly FeedPublication[]): void {
     const keys = new Set(publications.map((post) => post.key))
-    for (const key of this.#posts.keys()) if (!keys.has(key)) this.remove(key)
+    for (const key of new Set([...this.#posts.keys(), ...(this.#options.ledger?.publications() ?? [])])) if (!keys.has(key)) this.remove(key)
     for (const post of publications) this.publish(post)
   }
 
-  publish(publication: FeedPublication): void {
+  publish(publication: FeedPublication): void { this.#batch(() => this.#publish(publication)) }
+
+  #publish(publication: FeedPublication): void {
     const previous = this.#posts.get(publication.key)
     if (previous?.publication.revision === publication.revision) return
-    this.remove(publication.key)
-    const recipients = new Set(publication.recipients ?? [])
-    if (publication.invalidated) for (const actorId of this.#reviewers.get(publication.key) ?? []) recipients.add(actorId)
+    const retainedSequence = this.#options.ledger?.publicationSequence(publication.key, publication.revision)
+    if (previous || retainedSequence === undefined) this.remove(publication.key)
+    const sequence = retainedSequence ?? ++this.#sequence
+    this.#record({ kind: 'publication', key: publication.key, revision: publication.revision, sequence })
+    const priorities = new Map<string, { score: number; reason: RoutedFeedItem['reason'] }>()
+    for (const actorId of publication.recipients ?? []) priorities.set(actorId, { score: 2, reason: 'addressed' })
+    for (const subject of new Set(publication.dependencies ?? [])) {
+      for (const actorId of this.#exposedTo(subject)) if (!priorities.has(actorId)) priorities.set(actorId, { score: 1.3, reason: 'dependency' })
+    }
+    for (const subject of new Set(publication.contradictions ?? [])) {
+      for (const actorId of this.#exposedTo(subject)) priorities.set(actorId, { score: 2, reason: 'counterevidence' })
+    }
+    if (publication.invalidated) for (const subject of new Set([publication.key, ...(publication.subjects ?? [])])) {
+      for (const actorId of this.#exposedTo(subject)) priorities.set(actorId, { score: 2, reason: 'addressed' })
+    }
+    const recipients = new Set(priorities.keys())
     const compact = { ...publication, text: publication.text.slice(0, 4000), recipients: [...recipients] }
-    const post: PublicationState = { publication: compact, terms: this.#tokens(compact.text), sequence: ++this.#sequence, queuedFor: new Set() }
+    const post: PublicationState = { publication: compact, terms: this.#tokens(compact.text), sequence, queuedFor: new Set(), priorities }
     this.#posts.set(publication.key, post)
     this.#stats.published++
     for (const term of post.terms) add(this.#terms, term, publication.key)
     const addressed = recipients
     for (const actorId of addressed) {
       add(this.#addressed, actorId, publication.key)
-      if (actorId !== publication.authorId) this.#enqueue(actorId, post, 2, 'addressed')
+      const priority = priorities.get(actorId)!
+      if (actorId !== publication.authorId) this.#enqueue(actorId, post, priority.score, priority.reason)
     }
     const possible = new Map<string, number>()
     for (const term of post.terms) {
@@ -247,7 +354,7 @@ export class KnowledgeFeedRouter {
         if (index < 0) return
         this.#jobs.splice(index, 1)
         this.#stats.fallbackCalls++
-        this.#apply(queued, undefined, 'fallback')
+        try { this.#apply(queued, undefined, 'fallback') } catch { /* failure retained by #batch */ }
       }, this.#timeout)
       this.#jobs.push(queued)
       this.#pump()
@@ -266,6 +373,7 @@ export class KnowledgeFeedRouter {
   #score(post: PublicationState, actor: Recipient): number {
     let weight = 0
     for (const term of post.terms) if (actor.terms.has(term)) {
+      if (this.#posts.size >= 64 && (this.#terms.get(term)?.size ?? 0) > this.#posts.size * 0.9) continue
       const frequency = this.#interests.get(term)?.size ?? 0
       if (!this.#common(frequency)) weight += this.#weight(frequency)
     }
@@ -273,6 +381,11 @@ export class KnowledgeFeedRouter {
   }
 
   #apply(job: RouteJob, scores: Readonly<Record<string, number>> | undefined, reason: RoutedFeedItem['reason']): void {
+    if (this.#closed || this.#failure) return
+    this.#batch(() => this.#applyBatch(job, scores, reason))
+  }
+
+  #applyBatch(job: RouteJob, scores: Readonly<Record<string, number>> | undefined, reason: RoutedFeedItem['reason']): void {
     if (this.#posts.get(job.post.publication.key) !== job.post) return
     for (const candidate of job.candidates) {
       if (this.#recipients.get(candidate.actorId)?.generation !== candidate.generation) continue
@@ -285,7 +398,7 @@ export class KnowledgeFeedRouter {
 
   #pump(): void {
     const classify = this.#options.classify
-    if (!classify) return
+    if (!classify || this.#closed || this.#failure) return
     while (this.#active < this.#concurrency && this.#jobs.length) {
       const job = this.#jobs.shift()!
       clearTimeout(job.timer)
@@ -293,12 +406,13 @@ export class KnowledgeFeedRouter {
       this.#active++
       this.#stats.classifierCalls++
       const controller = new AbortController()
+      this.#controllers.add(controller)
       let decided = false
       const fallback = () => {
         if (decided) return
         decided = true
         this.#stats.fallbackCalls++
-        this.#apply(job, undefined, 'fallback')
+        try { this.#apply(job, undefined, 'fallback') } catch { /* failure retained by #batch */ }
       }
       const timer = setTimeout(() => { controller.abort(); fallback() }, this.#timeout)
       // A timed-out provider retains its physical slot until settlement; a hung provider cannot
@@ -306,8 +420,9 @@ export class KnowledgeFeedRouter {
       void Promise.resolve().then(() => classify(job.post.publication, job.candidates, controller.signal)).then((scores) => {
         if (decided) return
         decided = true
-        this.#apply(job, scores, 'classified')
+        try { this.#apply(job, scores, 'classified') } catch { /* failure retained by #batch */ }
       }, fallback).finally(() => {
+        this.#controllers.delete(controller)
         clearTimeout(timer)
         this.#active--
         this.#pump()
@@ -317,7 +432,7 @@ export class KnowledgeFeedRouter {
 
   #enqueue(actorId: string, post: PublicationState, score: number, reason: RoutedFeedItem['reason']): void {
     const actor = this.#recipients.get(actorId)
-    if (!actor) return
+    if (!actor || actor.acknowledged.has(post.publication.revision) || this.#options.ledger?.acknowledged(actorId, post.publication.revision)) return
     const item = { key: post.publication.key, revision: post.publication.revision, score, reason, sequence: post.sequence }
     const existing = actor.queue.get(item.key)
     if (existing?.revision === item.revision && existing.score >= score) return
@@ -330,40 +445,61 @@ export class KnowledgeFeedRouter {
       this.#posts.get(worst.key)?.queuedFor.delete(actorId)
       this.#stats.evictions++
       if (worst === item) return
+      this.#record({ kind: 'drop', actorId, key: worst.key, revision: worst.revision })
     }
     actor.arrivals.add(item.revision)
+    this.#record({ kind: 'queue', actorId, item })
   }
 
   /** Acknowledgement is explicit; an offered result is not evidence of use. */
   acknowledge(actorId: string, revisions: ReadonlySet<string>): void {
-    const actor = this.#recipients.get(actorId)
-    if (!actor) return
-    for (const [key, item] of actor.queue) if (revisions.has(item.revision)) {
-      actor.queue.delete(key)
-      actor.arrivals.delete(item.revision)
-      this.#posts.get(key)?.queuedFor.delete(actorId)
-      this.#rememberExposure(actorId, actor, key)
-    }
+    this.#batch(() => {
+      const actor = this.#recipients.get(actorId)
+      if (!actor) return
+      for (const revision of revisions) {
+        if (!this.#options.ledger) actor.acknowledged.add(revision)
+        this.#record({ kind: 'ack', actorId, revision })
+      }
+      for (const [key, item] of actor.queue) if (revisions.has(item.revision)) {
+        actor.queue.delete(key)
+        actor.arrivals.delete(item.revision)
+        this.#posts.get(key)?.queuedFor.delete(actorId)
+        this.#record({ kind: 'drop', actorId, key, revision: item.revision })
+        this.#rememberExposure(actorId, actor, key)
+      }
+    })
   }
 
   peek(actorId: string, limit = 8): readonly RoutedFeedItem[] {
+    this.#healthy()
     const actor = this.#recipients.get(actorId)
     if (!actor) return []
     return [...actor.queue.values()].sort(compare).slice(0, limit)
   }
 
   #rememberExposure(actorId: string, actor: Recipient, key: string): void {
+    this.#record({ kind: 'expose', actorId, subject: key })
+    for (const subject of this.#posts.get(key)?.publication.subjects ?? []) this.#record({ kind: 'expose', actorId, subject })
     actor.reviewedKeys.delete(key)
     actor.reviewedKeys.add(key)
     add(this.#reviewers, key, actorId)
-    if (actor.reviewedKeys.size > 256) {
+    for (const subject of this.#posts.get(key)?.publication.subjects ?? []) {
+      actor.reviewedKeys.delete(subject)
+      actor.reviewedKeys.add(subject)
+      add(this.#reviewers, subject, actorId)
+    }
+    while (actor.reviewedKeys.size > 256) {
       const oldest = actor.reviewedKeys.values().next().value!
       actor.reviewedKeys.delete(oldest)
       remove(this.#reviewers, oldest, actorId)
     }
   }
 
-  offered(actorId: string, items: readonly Pick<RoutedFeedItem, 'key' | 'revision'>[]): void {
+  offered(actorId: string, items: readonly FeedEdge[]): void {
+    this.#batch(() => this.#offered(actorId, items))
+  }
+
+  #offered(actorId: string, items: readonly FeedEdge[]): void {
     const actor = this.#recipients.get(actorId)
     if (!actor) return
     for (const item of items) {
@@ -376,8 +512,42 @@ export class KnowledgeFeedRouter {
     }
   }
 
+  /** Observe a source read or retrieval without claiming the agent used it. */
+  observe(actorId: string, items: readonly FeedEdge[]): void {
+    this.#batch(() => {
+      const actor = this.#recipients.get(actorId)
+      if (!actor) return
+      for (const item of items) this.#rememberExposure(actorId, actor, item.key)
+    })
+  }
+
+  get durableCursors(): boolean { return this.#options.ledger !== undefined }
+
+  /** The receipt digest is an opaque, actor-bound cursor; store only this batch. */
+  offerCursor(actorId: string, cursor: string, items: readonly FeedEdge[]): void {
+    if (!this.#options.ledger) throw new Error('durable feed ledger required')
+    this.#batch(() => {
+      this.#offered(actorId, items)
+      this.#record({ kind: 'offer', actorId, cursor, items })
+    })
+  }
+
+  acknowledgeCursor(actorId: string, cursor: string): void {
+    this.#healthy()
+    const ledger = this.#options.ledger
+    if (!ledger) throw new Error('durable feed ledger required')
+    this.acknowledge(actorId, new Set(ledger.offer(actorId, cursor).map(item => item.revision)))
+  }
+
+  close(): void {
+    this.#closed = true
+    for (const job of this.#jobs.splice(0)) clearTimeout(job.timer)
+    for (const controller of this.#controllers) controller.abort()
+  }
+
   /** Arrival-gated advisory. Idle polling does not repeatedly nag the agent. */
   nudge(actorId: string): { count: number; urgent: number } | undefined {
+    this.#healthy()
     const actor = this.#recipients.get(actorId)
     if (!actor || !actor.arrivals.size || !actor.queue.size) return undefined
     const now = this.#options.now?.() ?? Date.now()
