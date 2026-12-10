@@ -18,7 +18,7 @@ const tools = createKnowledgeTools({
 ```
 
 `knowledge_search` builds a brief and mints a retrieval receipt on every call, so retrieval is recorded by the infrastructure rather than claimed by the run.
-`knowledge_feed` ranks the same live, scoped pages against an agent's current question. Existing `knowledge_record` writes fill it automatically; no second publish is needed. Pass `nextCursor` back as `cursor` after reviewing a batch to exclude those exact page revisions. New or revised pages can surface on the next poll. The opaque, durable cursor is bound to the host-provided run and actor, not an identity chosen by the model. Omit it for a fresh or late-join feed; retry the preceding cursor after a lost response. Feed calls mint the same retrieval receipts as search; reviewing a batch is not proof of downstream use. The feed is pull-based and does not interrupt inference. Cursor files are immutable derived records under `.agent-knowledge/feed-cursors/`; retain them with the run. A cursor stores only versions still visible when advanced; it is not a general history of knowledge use.
+The [feed contract](../README.md#give-an-agent-the-tools) covers registration, pending revisions, restart and receipts.
 `knowledge_read` reports an id visible at two origins as `ambiguous` with both candidates, and never chooses one.
 `knowledge_record` writes into this run's store through the intake gate.
 Pass `proposal: { path, content }` to record a single page with literal Markdown. A text proposal uses complete `---FILE: <page-path>---` / `---END FILE---` blocks, with delimiters on separate lines.

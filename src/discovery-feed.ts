@@ -113,8 +113,8 @@ interface PublicationState {
   publication: Omit<FeedPublication, 'text' | 'dependencies' | 'contradictions'>
   terms: readonly string[]
   sequence: number
-  queuedFor: Set<string>
-  priorities: Map<string, { score: number; reason: RoutedFeedItem['reason'] }>
+  queuedFor?: Set<string>
+  priorities?: Map<string, { score: number; reason: RoutedFeedItem['reason'] }>
 }
 
 interface ScoredCandidate extends FeedCandidate {
@@ -257,7 +257,7 @@ export class KnowledgeFeedRouter {
     this.#record({ kind: 'context', actorId, context: compact })
     if (previous) {
       for (const term of previous.terms) remove(this.#interests, term, actorId)
-      for (const key of previous.queue.keys()) this.#posts.get(key)?.queuedFor.delete(actorId)
+      for (const key of previous.queue.keys()) this.#unqueue(key, actorId)
     }
     const actor: Recipient = {
       context: compact,
@@ -297,8 +297,6 @@ export class KnowledgeFeedRouter {
               publication: source,
               sequence: item.sequence,
               terms: [],
-              priorities: new Map(),
-              queuedFor: new Set<string>(),
             })
           if (post?.publication.revision === item.revision) {
             this.#schedule({
@@ -327,10 +325,10 @@ export class KnowledgeFeedRouter {
       const post = this.#posts.get(key)!
       if (
         post.publication.authorId === actorId ||
-        (retained && post.sequence <= retained.after && !post.priorities.has(actorId))
+        (retained && post.sequence <= retained.after && !post.priorities?.has(actorId))
       )
         continue
-      const priority = post.priorities.get(actorId)
+      const priority = post.priorities?.get(actorId)
       const score = priority?.score ?? (this.#options.broadcast ? 1 : this.#score(post, actor))
       if (score >= NORMAL)
         this.#enqueue(
@@ -351,7 +349,7 @@ export class KnowledgeFeedRouter {
     const actor = this.#recipients.get(actorId)
     if (!actor) return
     for (const term of actor.terms) remove(this.#interests, term, actorId)
-    for (const key of actor.queue.keys()) this.#posts.get(key)?.queuedFor.delete(actorId)
+    for (const key of actor.queue.keys()) this.#unqueue(key, actorId)
     for (const key of actor.reviewedKeys) remove(this.#reviewers, key, actorId)
     this.#recipients.delete(actorId)
     this.#record({ kind: 'offline', actorId, sequence: this.#sequence })
@@ -367,7 +365,7 @@ export class KnowledgeFeedRouter {
       this.#record({ kind: 'remove', key })
       return
     }
-    for (const actorId of post.queuedFor) {
+    for (const actorId of post.queuedFor ?? []) {
       const actor = this.#recipients.get(actorId)
       actor?.queue.delete(key)
       actor?.arrivals.delete(post.publication.revision)
@@ -379,7 +377,7 @@ export class KnowledgeFeedRouter {
   #forget(post: PublicationState): void {
     const key = post.publication.key
     for (const term of post.terms) remove(this.#terms, term, key)
-    for (const actorId of post.priorities.keys()) remove(this.#addressed, actorId, key)
+    for (const actorId of post.priorities?.keys() ?? []) remove(this.#addressed, actorId, key)
     this.#posts.delete(key)
   }
 
@@ -439,11 +437,10 @@ export class KnowledgeFeedRouter {
         for (const actorId of this.#exposedTo(subject))
           priorities.set(actorId, { score: 2, reason: 'addressed' })
       }
-    const recipients = new Set(priorities.keys())
     const compact = {
       ...publication,
       text: publication.text.slice(0, 4000),
-      recipients: [...recipients],
+      recipients: priorities.size ? [...priorities.keys()] : undefined,
     }
     // Only outstanding classifier jobs need text. Keep one bounded token list and exact
     // references in the long-lived index, never a second copy of the knowledge page.
@@ -451,7 +448,6 @@ export class KnowledgeFeedRouter {
       key: compact.key,
       revision: compact.revision,
       authorId: compact.authorId,
-      recipients: compact.recipients,
       subjects: compact.subjects,
       invalidated: compact.invalidated,
     }
@@ -459,8 +455,7 @@ export class KnowledgeFeedRouter {
       publication: reference,
       terms: [...this.#tokens(compact.text)],
       sequence,
-      queuedFor: new Set(),
-      priorities,
+      priorities: priorities.size ? priorities : undefined,
     }
     if (this.#options.history && this.#posts.size >= 4096) {
       this.#cold = true
@@ -469,16 +464,14 @@ export class KnowledgeFeedRouter {
     this.#posts.set(publication.key, post)
     this.#stats.published++
     for (const term of post.terms) add(this.#terms, term, publication.key)
-    const addressed = recipients
-    for (const actorId of addressed) {
+    for (const [actorId, priority] of priorities) {
       add(this.#addressed, actorId, publication.key)
-      const priority = priorities.get(actorId)!
       if (actorId !== publication.authorId)
         this.#enqueue(actorId, post, priority.score, priority.reason)
     }
     if (this.#options.broadcast) {
       for (const actorId of this.#recipients.keys()) {
-        if (actorId !== publication.authorId && !addressed.has(actorId))
+        if (actorId !== publication.authorId && !priorities.has(actorId))
           this.#enqueue(actorId, post, 1, 'broadcast')
       }
       return
@@ -497,7 +490,7 @@ export class KnowledgeFeedRouter {
     }
     const candidates: ScoredCandidate[] = []
     for (const [actorId, weight] of possible) {
-      if (actorId === publication.authorId || addressed.has(actorId)) continue
+      if (actorId === publication.authorId || priorities.has(actorId)) continue
       const actor = this.#recipients.get(actorId)!
       candidates.push({
         actorId,
@@ -520,7 +513,7 @@ export class KnowledgeFeedRouter {
         }
         if (next.done) break
         const actorId = next.value
-        if (actorId === publication.authorId || addressed.has(actorId) || selectedIds.has(actorId))
+        if (actorId === publication.authorId || priorities.has(actorId) || selectedIds.has(actorId))
           continue
         const actor = this.#recipients.get(actorId)!
         selected.push({ actorId, context: actor.context, generation: actor.generation, score: 0 })
@@ -707,6 +700,11 @@ export class KnowledgeFeedRouter {
     }
   }
 
+  #unqueue(key: string, actorId: string): void {
+    const post = this.#posts.get(key)
+    if (post?.queuedFor?.delete(actorId) && !post.queuedFor.size) post.queuedFor = undefined
+  }
+
   #enqueue(
     actorId: string,
     post: PublicationState,
@@ -734,10 +732,11 @@ export class KnowledgeFeedRouter {
       return
     }
     const existing = actor.queue.get(item.key)
-    if (existing?.revision === item.revision && existing.score >= score) return
+    if (existing?.revision === item.revision && existing.score >= item.score) return
     this.#record({ kind: 'queue', actorId, item })
     actor.queue.set(item.key, item)
-    this.#posts.get(item.key)?.queuedFor.add(actorId)
+    const post = this.#posts.get(item.key)
+    if (post) (post.queuedFor ??= new Set()).add(actorId)
     if (actor.queue.size > this.#queueLimit) {
       // Only the worst item is needed. Avoid sorting and allocating the entire inbox
       // on every admitted publication once the queue is saturated.
@@ -746,7 +745,7 @@ export class KnowledgeFeedRouter {
         if (compare(candidate, worst) > 0) worst = candidate
       actor.queue.delete(worst.key)
       actor.arrivals.delete(worst.revision)
-      this.#posts.get(worst.key)?.queuedFor.delete(actorId)
+      this.#unqueue(worst.key, actorId)
       this.#stats.evictions++
       if (worst === item) return
     }
@@ -766,7 +765,7 @@ export class KnowledgeFeedRouter {
         if (revisions.has(item.revision)) {
           actor.queue.delete(key)
           actor.arrivals.delete(item.revision)
-          this.#posts.get(key)?.queuedFor.delete(actorId)
+          this.#unqueue(key, actorId)
           this.#record({ kind: 'drop', actorId, key, revision: item.revision })
           this.#rememberExposure(actorId, actor, key, item.revision)
         }
