@@ -130,7 +130,7 @@ function prepareView(chain: readonly OriginatedPage[]) {
 type FeedScope = {
   stores: RunScopedStores
   runId: string
-  changed: Map<string, string | null>
+  changed(key: string, revision: string | null): void
   refresh(chain: readonly OriginatedPage[], visibility: KnowledgeVisibilitySnapshot): void
   snapshot: string | undefined
   generation: number
@@ -196,7 +196,22 @@ function buildFeedView(chain: readonly OriginatedPage[], visibility: KnowledgeVi
     for (const { entry, pageDigest } of byKey.values())
       yield publicationFor(entry.origin, entry.page, pageDigest)
   }
-  return { byKey, publications, citationCounts }
+  let coldBrief: ReturnType<typeof prepareKnowledgeBrief> | undefined
+  return {
+    byKey,
+    publications,
+    citationCounts,
+    get coldBrief() {
+      if (coldBrief) return coldBrief
+      if (Array.from(citationCounts.values()).some((count) => count > 1)) {
+        const addressable = chain.filter(
+          ({ origin, page }) => citationCounts.get(feedKey(origin, page.id)) === 1,
+        )
+        coldBrief = prepareKnowledgeBrief(addressable)
+      } else coldBrief = prepareView(chain).brief
+      return coldBrief
+    },
+  }
 }
 
 function feedView(chain: readonly OriginatedPage[], visibility: KnowledgeVisibilitySnapshot) {
@@ -234,7 +249,9 @@ export async function openRunKnowledgeFeed(
             yield* feedView(chain, visibility).publications()
             return
           }
-          for (const { page, origin } of prepareView(chain).brief(context, { limit }).results) {
+          if (!context.trim()) return
+          for (const { page, origin } of feedView(chain, visibility).coldBrief(context, { limit })
+            .results) {
             if (!page.path.endsWith('.b64'))
               yield publicationFor(origin, page, immutablePageDigest(page))
           }
@@ -243,18 +260,30 @@ export async function openRunKnowledgeFeed(
     }),
   })
   router.reconcile(feedView(chain, visibility).publications())
-  const changed = new Map<string, string | null>()
+  let changed: Map<string, string | null> | undefined = new Map()
   feedScopes.set(router, {
     stores,
     runId,
     snapshot: visibility.snapshotDigest,
     generation: 0,
-    changed,
+    changed(key, revision) {
+      if (!changed) return
+      changed.set(key, revision)
+      // A write-only burst can precede the first reader. Full reconciliation at its next
+      // snapshot bounds this posting overlay even when no consumer polls for hours.
+      if (changed.size > 4096) changed = undefined
+    },
     refresh(nextChain, nextVisibility) {
       const previous = feedView(chain, visibility).byKey
       chain = nextChain
       visibility = nextVisibility
-      const current = feedView(chain, visibility).byKey
+      const view = feedView(chain, visibility)
+      if (!changed) {
+        router.reconcile(view.publications())
+        changed = new Map()
+        return
+      }
+      const current = view.byKey
       for (const [key, { entry, pageDigest }] of current) {
         const projected = changed.has(key) ? changed.get(key) : previous.get(key)?.pageDigest
         if (projected !== pageDigest)
@@ -618,13 +647,13 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
                 .filter((path) => !path.endsWith('.b64'))
                 .map((path) => {
                   const written = writtenPages.get(path)!
-                  scope.changed.set(feedKey('here', path), written.pageDigest)
+                  scope.changed(feedKey('here', path), written.pageDigest)
                   return publicationFor('here', written.page, written.pageDigest, options.actorId)
                 }),
             )
             for (const path of parsed.deletes) {
               const key = feedKey('here', path)
-              scope.changed.set(key, null)
+              scope.changed(key, null)
               router.remove(key)
             }
           } catch {
