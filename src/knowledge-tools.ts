@@ -222,6 +222,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
       visibility,
       ...(visibilityArtifact ? { visibilityArtifact } : {}),
       results: brief.results,
+      ...(feed ? { attributes: { surface: 'knowledge_feed', inputCursor: input.cursor ?? null } } : {}),
       createdAt: options.now?.(),
     })
     await options.recordRetrieval?.(receipt)
