@@ -80,8 +80,8 @@ interface Recipient {
 }
 
 interface PublicationState {
-  publication: FeedPublication
-  terms: Set<string>
+  publication: Omit<FeedPublication, 'text' | 'dependencies' | 'contradictions'>
+  terms: readonly string[]
   sequence: number
   queuedFor: Set<string>
   priorities: Map<string, { score: number; reason: RoutedFeedItem['reason'] }>
@@ -91,7 +91,7 @@ interface ScoredCandidate extends FeedCandidate {
   generation: number
 }
 
-type RouteJob = { post: PublicationState; candidates: ScoredCandidate[]; timer?: ReturnType<typeof setTimeout> }
+type RouteJob = { post: PublicationState; publication: FeedPublication; candidates: ScoredCandidate[]; timer?: ReturnType<typeof setTimeout> }
 
 const NORMAL = 0.65
 const URGENT = 1.55
@@ -269,6 +269,11 @@ export class KnowledgeFeedRouter {
 
   publish(publication: FeedPublication): void { this.#batch(() => this.#publish(publication)) }
 
+  /** A committed batch shares one ledger transaction; never batch unrelated run scopes. */
+  publishMany(publications: readonly FeedPublication[]): void {
+    this.#batch(() => { for (const publication of publications) this.#publish(publication) })
+  }
+
   #publish(publication: FeedPublication): void {
     const previous = this.#posts.get(publication.key)
     if (previous?.publication.revision === publication.revision) return
@@ -289,7 +294,11 @@ export class KnowledgeFeedRouter {
     }
     const recipients = new Set(priorities.keys())
     const compact = { ...publication, text: publication.text.slice(0, 4000), recipients: [...recipients] }
-    const post: PublicationState = { publication: compact, terms: this.#tokens(compact.text), sequence, queuedFor: new Set(), priorities }
+    // Only outstanding classifier jobs need text. Keep one bounded token list and exact
+    // references in the long-lived index, never a second copy of the knowledge page.
+    const reference = { key: compact.key, revision: compact.revision, authorId: compact.authorId,
+      recipients: compact.recipients, subjects: compact.subjects, invalidated: compact.invalidated }
+    const post: PublicationState = { publication: reference, terms: [...this.#tokens(compact.text)], sequence, queuedFor: new Set(), priorities }
     this.#posts.set(publication.key, post)
     this.#stats.published++
     for (const term of post.terms) add(this.#terms, term, publication.key)
@@ -337,9 +346,9 @@ export class KnowledgeFeedRouter {
     }
     this.#stats.shortlistedPairs += selected.length
     if (selected.length === 0) return
-    if (!this.#options.classify) this.#apply({ post, candidates: selected }, undefined, 'interest')
+    if (!this.#options.classify) this.#apply({ post, publication: compact, candidates: selected }, undefined, 'interest')
     else for (let offset = 0; offset < selected.length; offset += this.#classifierBatchSize) {
-      this.#schedule({ post, candidates: selected.slice(offset, offset + this.#classifierBatchSize) })
+      this.#schedule({ post, publication: compact, candidates: selected.slice(offset, offset + this.#classifierBatchSize) })
     }
   }
 
@@ -417,7 +426,7 @@ export class KnowledgeFeedRouter {
       const timer = setTimeout(() => { controller.abort(); fallback() }, this.#timeout)
       // A timed-out provider retains its physical slot until settlement; a hung provider cannot
       // cause unbounded fan-out. Further publications use the bounded backlog/fallback.
-      void Promise.resolve().then(() => classify(job.post.publication, job.candidates, controller.signal)).then((scores) => {
+      void Promise.resolve().then(() => classify(job.publication, job.candidates, controller.signal)).then((scores) => {
         if (decided) return
         decided = true
         try { this.#apply(job, scores, 'classified') } catch { /* failure retained by #batch */ }
@@ -439,7 +448,10 @@ export class KnowledgeFeedRouter {
     actor.queue.set(item.key, item)
     post.queuedFor.add(actorId)
     if (actor.queue.size > this.#queueLimit) {
-      const worst = [...actor.queue.values()].sort(compare).at(-1)!
+      // Only the worst item is needed. Avoid sorting and allocating the entire inbox
+      // on every admitted publication once the queue is saturated.
+      let worst = item
+      for (const candidate of actor.queue.values()) if (compare(candidate, worst) > 0) worst = candidate
       actor.queue.delete(worst.key)
       actor.arrivals.delete(worst.revision)
       this.#posts.get(worst.key)?.queuedFor.delete(actorId)
