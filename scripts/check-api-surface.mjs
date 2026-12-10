@@ -12,7 +12,7 @@
  * so that only a consumer-visible edit moves it:
  *
  *   - comments are removed, so a doc edit moves nothing;
- *   - whitespace is collapsed, so a formatting change moves nothing;
+ *   - whitespace outside literals is collapsed, so a formatting change moves nothing;
  *   - the declaration's own local name is blanked and every type reference is
  *     rewritten to a stable token, so the private names a bundler invents when
  *     two modules declare the same identifier move nothing;
@@ -41,14 +41,17 @@
  *
  * Usage:
  *   node scripts/check-api-surface.mjs [--write] [packageDirectory...]
- *   API_SURFACE_ROOT  repository to inspect (default: this repo)
+ *   API_SURFACE_ROOT          repository to inspect (default: this repo)
+ *   API_SURFACE_DEPENDENCIES  directory where a dependency not installed beside the package is
+ *                             fetched, so heritage from it can be read (release admission sets it)
  *
  * Default package directory is the repository root. `--write` regenerates the
  * records; without it the command compares and fails on any difference.
  */
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseSync } from 'oxc-parser'
 import {
@@ -65,54 +68,27 @@ const repoRoot = resolve(
 
 const args = process.argv.slice(2)
 const write = args.includes('--write')
-// Report which exported names are declared only as interfaces and type aliases,
-// for check-version-bump to tell a record correction from a narrowing.
-const typeDeclarations = args.includes('--type-declarations')
+const requireRecord = args.includes('--record')
 const packageDirectories = args.filter((argument) => !argument.startsWith('--'))
 if (packageDirectories.length === 0) packageDirectories.push('.')
 
-/** Declaration kind of a top-level declaration node. */
-const declarationKind = (node) => {
-  switch (node.type) {
-    case 'TSInterfaceDeclaration':
-    case 'TSTypeAliasDeclaration':
-      return 'type'
-    case 'ClassDeclaration':
-    case 'FunctionDeclaration':
-    case 'TSDeclareFunction':
-    case 'TSEnumDeclaration':
-    case 'TSModuleDeclaration':
-    case 'VariableDeclaration':
-      return 'value'
-    default:
-      throw new Error(`unhandled exported declaration node ${node.type}`)
-  }
+/** One declaration inventory owns both recognition and its exported kind. */
+const DECLARATION_KINDS = {
+  TSInterfaceDeclaration: 'type', TSTypeAliasDeclaration: 'type', ClassDeclaration: 'value',
+  FunctionDeclaration: 'value', TSDeclareFunction: 'value', TSEnumDeclaration: 'value',
+  TSModuleDeclaration: 'value', VariableDeclaration: 'value',
 }
 
-const DECLARATION_TYPES = new Set([
-  'ClassDeclaration',
-  'FunctionDeclaration',
-  'TSDeclareFunction',
-  'TSEnumDeclaration',
-  'TSInterfaceDeclaration',
-  'TSModuleDeclaration',
-  'TSTypeAliasDeclaration',
-  'VariableDeclaration',
-])
-
 const declaredNames = (node) => {
-  const named = (identifier, context) => {
-    // A destructuring pattern carries no single name. It cannot appear in a
-    // declaration file, so reaching here means the parse is not what this
-    // reader assumes — record nothing rather than a key of `undefined`.
-    if (identifier?.type === 'Identifier') return identifier.name
-    if (identifier?.type === 'Literal') return identifier.value
-    throw new Error(`cannot read the exported name of a ${context} (${identifier?.type})`)
-  }
-  if (node.type === 'VariableDeclaration') {
-    return node.declarations.map((declarator) => named(declarator.id, 'variable declarator'))
-  }
-  return [named(node.id, node.type)]
+  const variable = node.type === 'VariableDeclaration'
+  const identifiers = variable ? node.declarations.map((declarator) => declarator.id) : [node.id]
+  // A destructuring pattern carries no single name. It cannot appear in a
+  // declaration file, so reaching here means the parse is not what this
+  // reader assumes — refuse it rather than record a key of `undefined`.
+  return identifiers.map((identifier) => {
+    if (identifier?.type === 'Identifier' || identifier?.type === 'Literal') return nameOf(identifier)
+    throw new Error(`cannot read the exported name of a ${variable ? 'variable declarator' : node.type} (${identifier?.type})`)
+  })
 }
 
 /** The name a specifier or module-export node states, written bare or quoted. */
@@ -158,14 +134,16 @@ const readModule = (file, modules) => {
   const starSources = []
   const declare = (node) => {
     for (const name of declaredNames(node)) {
-      const list = declarations.get(name)
-      if (list === undefined) declarations.set(name, [node])
-      else list.push(node)
+      declarations.set(name, [...(declarations.get(name) ?? []), node])
     }
   }
   for (const node of parsed.program.body) {
-    if (DECLARATION_TYPES.has(node.type)) {
-      declare(node)
+    const declaration = node.type === 'ExportNamedDeclaration' ? node.declaration : node
+    if (declaration && Object.hasOwn(DECLARATION_KINDS, declaration.type)) {
+      declare(declaration)
+      if (node.type === 'ExportNamedDeclaration')
+        for (const name of declaredNames(declaration))
+          exported.set(name, { local: name, kind: DECLARATION_KINDS[declaration.type], source: null })
       continue
     }
     switch (node.type) {
@@ -181,14 +159,7 @@ const readModule = (file, modules) => {
         }
         break
       case 'ExportNamedDeclaration': {
-        if (node.declaration) {
-          declare(node.declaration)
-          const kind = declarationKind(node.declaration)
-          for (const name of declaredNames(node.declaration)) {
-            exported.set(name, { local: name, kind, source: null })
-          }
-          break
-        }
+        if (node.declaration) throw new Error(`unhandled exported declaration node ${node.declaration.type}`)
         for (const specifier of node.specifiers) {
           // `export type { A }` marks the statement; `export { type A }` marks
           // the specifier. Either one makes the name type-only.
@@ -283,26 +254,6 @@ const resolveExport = (file, name, ctx, visiting = new Set()) => {
   return null
 }
 
-const TYPE_ONLY_DECLARATIONS = new Set(['TSInterfaceDeclaration', 'TSTypeAliasDeclaration'])
-
-/**
- * The kind a consumer can use an export as. A name declared only as interfaces
- * and type aliases is a type however the build exports it: tsdown 0.22 listed
- * such names in a plain `export { A }`, tsdown 0.23 declares them in place, and
- * a record that followed the statement form flipped 221 names between the two.
- */
-const kindOfExport = (kind, origin, ctx) =>
-  kind === 'type' || declaredTypeOnly(origin, ctx) ? 'type' : kind
-
-/** True when every declaration behind `origin` is an interface or a type alias. */
-const declaredTypeOnly = (origin, ctx) => {
-  if (origin?.file === undefined || origin.name === undefined) return false
-  const declarations = readModule(origin.file, ctx.modules).declarations.get(origin.name) ?? []
-  return (
-    declarations.length > 0 && declarations.every((node) => TYPE_ONLY_DECLARATIONS.has(node.type))
-  )
-}
-
 /**
  * Every symbol `file` exports, name to kind and to the declaration behind it.
  * Follows `export * from` into the chunk files the build splits declarations
@@ -323,24 +274,114 @@ const exportsOfFile = (file, ctx, visiting = new Set()) => {
     }
   }
   for (const [name, record] of module.exported) {
-    const origin = resolveExport(file, name, ctx)
-    names.set(name, { kind: kindOfExport(record.kind, origin, ctx), origin })
+    names.set(name, { kind: record.kind, origin: resolveExport(file, name, ctx) })
   }
   visiting.delete(file)
   ctx.exports.set(file, names)
   return names
 }
 
-/** Every type this declaration names, as the identifier a reference resolves through. */
-const typeReferences = (node) => {
-  const found = []
+/** A dependency that could not be read from the registry: admission stops rather than guess. */
+class DependencyUnavailable extends Error {}
+
+const npmJson = (args) => {
+  try {
+    const output = execFileSync('npm', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 }).trim()
+    return output === '' ? null : JSON.parse(output)
+  } catch (error) {
+    if (/E404/.test(String(error.stderr))) return null
+    throw new DependencyUnavailable(`npm ${args.join(' ')} failed: ${String(error.stderr || error.message).trim()}`)
+  }
+}
+
+/**
+ * The newest version of `name` that the manifest's one stated range admits, fetched with
+ * `npm pack` (which runs no package code) into `cache`. Within one release line a member is only
+ * ever added, so that version names every member any admitted version names. A range spanning
+ * lines, stated differently in two fields, or not resolving through the registry gives `null`.
+ */
+const fetchDependency = (name, manifest, cache) => {
+  const ranges = new Set(['dependencies', 'peerDependencies', 'optionalDependencies']
+    .map((field) => manifest[field]?.[name]).filter((range) => range !== undefined))
+  if (ranges.size !== 1) return null
+  const [range] = ranges
+  if (typeof range !== 'string' || /^[a-z]+:/i.test(range) || range.includes('/')) return null
+  const versions = [npmJson(['view', `${name}@${range}`, 'version', '--json'])].flat()
+    .map((version) => /^(\d+)\.(\d+)\.(\d+)$/.exec(String(version))?.slice(1).map(Number)).filter(Boolean)
+  if (versions.length === 0) return null
+  if (new Set(versions.map(([major, minor]) => (major >= 1 ? `${major}` : `0.${minor}`))).size !== 1) return null
+  const version = versions.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]).at(-1).join('.')
+  const directory = join(cache, `${name.replace('/', '+')}@${version}`)
+  if (!existsSync(join(directory, 'package', 'package.json'))) {
+    mkdirSync(directory, { recursive: true })
+    let tarball
+    try {
+      tarball = execFileSync('npm', ['pack', `${name}@${version}`, '--pack-destination', directory, '--silent'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 }).trim().split('\n').at(-1)
+    } catch (error) {
+      throw new DependencyUnavailable(`npm pack ${name}@${version} failed: ${String(error.stderr || error.message).trim()}`)
+    }
+    execFileSync('tar', ['-xzf', join(directory, tarball), '-C', directory])
+  }
+  return join(directory, 'package')
+}
+
+/**
+ * Where a dependency's declarations are read: a copy installed under the inspected package, else,
+ * when `API_SURFACE_DEPENDENCIES` names a directory, a fetched one. `null` leaves it unread.
+ */
+const dependencyRoot = (name, ctx) => {
+  if (ctx.dependencies.has(name)) return ctx.dependencies.get(name)
+  let root = null
+  for (let directory = ctx.packageDir; ; directory = dirname(directory)) {
+    const installed = join(directory, 'node_modules', name)
+    if (existsSync(join(installed, 'package.json'))) {
+      root = installed
+      break
+    }
+    if (directory === repoRoot || dirname(directory) === directory) break
+  }
+  const cache = process.env.API_SURFACE_DEPENDENCIES
+  if (root === null && cache) root = fetchDependency(name, ctx.manifest, resolve(cache))
+  ctx.dependencies.set(name, root)
+  return root
+}
+
+/** The declaration a dependency's entry point `specifier` exports as `name`, or `null`. */
+const dependencyOrigin = (specifier, name, ctx) => {
+  const segments = specifier.split('/')
+  const packageName = segments.slice(0, specifier.startsWith('@') ? 2 : 1).join('/')
+  const subpath = ['.', ...segments.slice(packageName.split('/').length)].join('/')
+  const root = dependencyRoot(packageName, ctx)
+  if (root === null) return null
+  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  const types = manifest.types ?? manifest.typings
+  const entries = manifest.exports !== undefined ? resolveExportEntries(manifest, root).entries
+    : subpath === '.' && types ? [{ subpath, file: resolve(root, types) }] : []
+  const entry = entries.find((item) => item.subpath === subpath)
+  if (entry === undefined || !existsSync(entry.file)) return null
+  const origin = resolveExport(entry.file, name, ctx)
+  return origin?.file !== undefined && origin.name !== undefined ? origin : null
+}
+
+const REFERENCE_FIELDS = {
+  ClassDeclaration: 'superClass', TSTypeReference: 'typeName', TSTypeQuery: 'exprName',
+  TSInterfaceHeritage: 'expression', TSClassImplements: 'expression',
+}
+
+/** References to resolve, and literal spans whose whitespace is part of the type. */
+const declarationParts = (node) => {
+  const references = []
+  const literals = []
   const leftmost = (name) => {
     let current = name
-    while (current?.type === 'TSQualifiedName') current = current.left
+    while (current?.type === 'TSQualifiedName' || current?.type === 'MemberExpression') {
+      current = current.type === 'TSQualifiedName' ? current.left : current.object
+    }
     return current?.type === 'Identifier' ? current : null
   }
   const take = (identifier) => {
-    if (identifier !== null) found.push(identifier)
+    if (identifier !== null) references.push(identifier)
   }
   const visit = (value) => {
     if (value === null || typeof value !== 'object') return
@@ -348,27 +389,16 @@ const typeReferences = (node) => {
       for (const element of value) visit(element)
       return
     }
-    switch (value.type) {
-      case 'TSTypeReference':
-        take(leftmost(value.typeName))
-        break
-      case 'TSTypeQuery':
-        take(leftmost(value.exprName))
-        break
-      case 'TSInterfaceHeritage':
-      case 'TSClassImplements':
-        take(leftmost(value.expression))
-        break
-      default:
-        break
-    }
+    if (value.type === 'Literal' || value.type === 'TemplateElement') literals.push(value)
+    const field = REFERENCE_FIELDS[value.type]
+    if (field !== undefined) take(leftmost(value[field]))
     for (const key of Object.keys(value)) {
       if (key === 'type' || key === 'start' || key === 'end') continue
       visit(value[key])
     }
   }
   visit(node)
-  return found
+  return { references, literals }
 }
 
 const originKey = (origin) => {
@@ -382,7 +412,7 @@ const digestOf = (text) => createHash('sha256').update(text).digest('hex').slice
 
 /**
  * The declaration as the shape comparison reads it: no comments, no private
- * naming, whitespace collapsed, and every type reference replaced by a token
+ * naming, non-literal whitespace collapsed, and every reference replaced by a token
  * that does not move when the bundler renames what it emits.
  */
 const normalizedDeclaration = (module, node, selfName, ctx, inlining) => {
@@ -400,21 +430,36 @@ const normalizedDeclaration = (module, node, selfName, ctx, inlining) => {
       edits.push({ start: comment.start, end: comment.end, text: ' ' })
     }
   }
-  for (const reference of typeReferences(node)) {
+  const { references, literals } = declarationParts(node)
+  for (const literal of literals) {
+    edits.push({
+      start: literal.start,
+      end: literal.end,
+      text: module.source.slice(literal.start, literal.end),
+      literal: true,
+    })
+  }
+  for (const reference of references) {
     const token = referenceToken(module, reference.name, selfName, ctx, inlining)
     if (token === null) continue
     edits.push({ start: reference.start, end: reference.end, text: token })
   }
   edits.sort((left, right) => left.start - right.start)
+  const parts = []
   let text = ''
   let cursor = node.start
   for (const edit of edits) {
     if (edit.start < cursor) continue
-    text += module.source.slice(cursor, edit.start) + edit.text
+    text += module.source.slice(cursor, edit.start)
+    if (edit.literal) {
+      parts.push(text.replace(/\s+/g, ' '), edit.text)
+      text = ''
+    } else text += edit.text
     cursor = edit.end
   }
   text += module.source.slice(cursor, node.end)
-  return text.replace(/\s+/g, ' ').trim()
+  parts.push(text.replace(/\s+/g, ' '))
+  return parts.join('').trim()
 }
 
 /**
@@ -458,21 +503,114 @@ const shapeOfOrigin = (origin, ctx, inlining = new Set()) => {
   const cached = inlining.size === 0 ? ctx.shapes.get(key) : undefined
   if (cached !== undefined) return cached
   const module = readModule(origin.file, ctx.modules)
-  if (origin.node !== undefined) {
-    return digestOf(normalizedDeclaration(module, origin.node, null, ctx, inlining))
-  }
-  const nodes = module.declarations.get(origin.name)
+  const nodes = origin.node ? [origin.node] : module.declarations.get(origin.name)
   if (nodes === undefined) {
     throw new Error(`${origin.file} states no declaration for "${origin.name}"`)
   }
   const digest = digestOf(
-    nodes.map((node) => normalizedDeclaration(module, node, origin.name, ctx, inlining)).join('\n'),
+    nodes.map((node) => normalizedDeclaration(module, node, origin.name ?? null, ctx, inlining)).join('\n'),
   )
   if (inlining.size === 0) ctx.shapes.set(key, digest)
   return digest
 }
 
 const unwrap = (type) => (type?.type === 'TSParenthesizedType' ? unwrap(type.typeAnnotation) : type)
+
+// Pick's exact key set lets own members be compared without expanding the generic parent.
+const literalKeys = (type, file, ctx, names = new Set()) => {
+  type = unwrap(type)
+  if (type?.type === 'TSLiteralType' && typeof type.literal.value === 'string') return [type.literal.value]
+  const list = type?.type === 'TSUnionType' ? type.types
+    : type?.type === 'TSTupleType' ? type.elementTypes : null
+  if (list) {
+    const keys = list.map((item) => literalKeys(item, file, ctx, names))
+    return keys.every((item) => item !== null) ? keys.flat() : null
+  }
+  if (type?.type === 'TSTypeOperator' && type.operator === 'readonly') return literalKeys(type.typeAnnotation, file, ctx, names)
+  if (type?.type === 'TSTypeReference' && type.typeName.type === 'Identifier' &&
+      type.typeName.name === 'Exclude' && resolveBinding(file, 'Exclude', ctx) === null &&
+      type.typeArguments?.params.length === 2) {
+    const all = literalKeys(type.typeArguments.params[0], file, ctx, names)
+    const removed = literalKeys(type.typeArguments.params[1], file, ctx, names)
+    return all && removed ? all.filter((key) => !removed.includes(key)) : null
+  }
+  const query = type?.type === 'TSIndexedAccessType' && type.indexType.type === 'TSNumberKeyword'
+    ? unwrap(type.objectType) : null
+  const name = query?.type === 'TSTypeQuery' ? query.exprName
+    : type?.type === 'TSTypeReference' && !type.typeArguments ? type.typeName : null
+  if (name?.type !== 'Identifier' || names.size >= 64) return null
+  const target = resolveBinding(file, name.name, ctx)
+  if (!target?.file || names.has(originKey(target))) return null
+  const nodes = readModule(target.file, ctx.modules).declarations.get(target.name)
+  if (nodes?.length !== 1) return null
+  const node = nodes[0]
+  const annotation = query ? node.type === 'VariableDeclaration' && node.kind === 'const' && node.declarations.length === 1 && node.declarations[0].id.typeAnnotation?.typeAnnotation
+    : node.type === 'TSTypeAliasDeclaration' && node.typeAnnotation
+  return annotation ? literalKeys(annotation, target.file, ctx, new Set([...names, originKey(target)])) : null
+}
+
+// The member names a heritage clause makes an interface inherit, read through `Omit`, `Pick`,
+// plain aliases, intersections and interfaces, local or in a dependency; each dependency
+// declaration read is pushed onto `reached`. An index signature, a computed key, a generic alias
+// or anything else whose names are not stated gives `null`.
+const statedNames = (members) => members.every((member) =>
+  (member.type === 'TSPropertySignature' || (member.type === 'TSMethodSignature' && member.kind === 'method')) &&
+  !member.computed && (member.key.type === 'Identifier' || typeof member.key.value === 'string'))
+  ? members.map((member) => (member.key.type === 'Identifier' ? member.key.name : member.key.value)) : null
+const typeNames = (type, file, ctx, reached, depth) => {
+  type = unwrap(type)
+  if (type?.type === 'TSTypeLiteral') return statedNames(type.members)
+  if (type?.type === 'TSIntersectionType') {
+    const names = type.types.map((member) => typeNames(member, file, ctx, reached, depth + 1))
+    return names.every((item) => item !== null) ? [...new Set(names.flat())] : null
+  }
+  return type?.type === 'TSTypeReference' && type.typeName.type === 'Identifier'
+    ? heritageNames(type.typeName.name, type.typeArguments, file, ctx, reached, depth + 1) : null
+}
+const heritageNames = (name, typeArguments, file, ctx, reached, depth) => {
+  if (depth > 16) return null
+  const params = typeArguments?.params ?? []
+  let target = resolveBinding(file, name, ctx)
+  if (target === null && name === 'Omit' && params.length === 2) {
+    const names = typeNames(params[0], file, ctx, reached, depth + 1)
+    const removed = literalKeys(params[1], file, ctx)
+    return names && removed ? names.filter((key) => !removed.includes(key)) : null
+  }
+  if (target === null && name === 'Pick' && params.length === 2) return literalKeys(params[1], file, ctx)
+  if (target?.external !== undefined) {
+    target = dependencyOrigin(target.external, target.name, ctx)
+    if (target !== null) reached.push(target)
+  }
+  if (target?.file === undefined || target.name === undefined) return null
+  const nodes = readModule(target.file, ctx.modules).declarations.get(target.name)
+  if (nodes?.length !== 1) return null
+  const [base] = nodes
+  if (base.type === 'TSInterfaceDeclaration') {
+    const inherited = (base.extends ?? []).map((parent) => parent.expression.type === 'Identifier'
+      ? heritageNames(parent.expression.name, parent.typeArguments, target.file, ctx, reached, depth + 1) : null)
+    const own = statedNames(base.body.body)
+    return own && inherited.every((item) => item !== null) ? [...new Set([...own, ...inherited.flat()])] : null
+  }
+  // A generic alias can compute its keys from its arguments, so only a plain one is read.
+  return base.type === 'TSTypeAliasDeclaration' && !base.typeParameters && params.length === 0
+    ? typeNames(base.typeAnnotation, target.file, ctx, reached, depth + 1) : null
+}
+
+/**
+ * What a heritage clause makes an interface inherit: its member names (`keys`) and the digests of
+ * the dependency declarations they were read from (`reached`), or `null` when they cannot be read.
+ */
+const heritageOf = (parent, file, ctx) => {
+  if (parent.expression.type !== 'Identifier') return null
+  const reached = []
+  try {
+    const keys = heritageNames(parent.expression.name, parent.typeArguments, file, ctx, reached, 0)
+    return keys === null ? null : { keys, reached: reached.map((origin) => shapeOfOrigin(origin, ctx)) }
+  } catch (error) {
+    if (error instanceof DependencyUnavailable) throw error
+    return null
+  }
+}
 
 /**
  * The parts of one exported declaration a consumer depends on separately, so
@@ -482,27 +620,47 @@ const unwrap = (type) => (type?.type === 'TSParenthesizedType' ? unwrap(type.typ
  *
  *   `name` `name?` `readonly name`  a property     `name()` `name?()`  a method
  *   `(0)` `(1?)` `(...2)` `this`    a parameter    `=>`  the return type
- *   `|<digest>`  a union member     `&<digest>`  a non-literal intersection part
+ *   `|<digest>` or `|tag:...` a union variant, an untagged one with its parts when it has them;
+ *   `&<digest>` an opaque intersection member or `Pick` projection
  *   `@0` `@1`    a signature of a function value         `<>` type parameters
- *   `extends`    heritage
- *   `~<digest>`  any other member (index, call or construct signature, accessor)
+ *   `Promise<>`  the value of a `Promise`; `~readonly-array` the element of a readonly array
+ *   `~form`     completely accounted declaration kind; private heritage is flattened
+ *   `~call` an interface's call signature; `~<digest>` any other member (index, construct, accessor)
  *
- * A declaration with nothing to split — a class, an enum, a namespace, an alias
- * of one named type — states no parts, and a change to it stays unclassified.
+ * Unsupported, cyclic or ambiguous declarations stay opaque. Only bounded local
+ * non-generic aliases, private heritage and intersection members, and exact mutable const maps expand.
+ * An interface keeps its own members beside a heritage clause whose inherited member names can be
+ * read, from a dependency's declarations too; `extends <n>` binds the clause and what it reached.
  */
-const partsOfOrigin = (origin, ctx) => {
+const partsOfOrigin = (origin, ctx, visiting = new Set(), mutable = false) => {
   if (origin?.file === undefined || origin.name === undefined) return null
+  const key = originKey(origin)
+  if (visiting.has(key) || visiting.size >= 64) return null
+  const seen = new Set([...visiting, key])
   const module = readModule(origin.file, ctx.modules)
   const nodes = module.declarations.get(origin.name)
   // A part is only ever compared with the same part of one other version, so a
   // shorter digest keeps the record small without a meaningful collision risk.
-  const digest = (node) =>
-    digestOf(normalizedDeclaration(module, node, origin.name, ctx, new Set())).slice(0, 8)
+  const digest = (node) => digestOf(
+    node.type === 'TSLiteralType' && typeof node.literal.value === 'string'
+      ? JSON.stringify(node.literal.value) : normalizedDeclaration(module, node, origin.name, ctx, new Set()),
+  ).slice(0, 8)
+  const localParts = (name, projection = false) => {
+    if (name?.type !== 'Identifier') return null
+    const target = resolveBinding(module.file, name.name, ctx)
+    if (!projection && ctx.publicNames.has(originKey(target))) return null
+    const parts = partsOfOrigin(target, ctx, seen, projection)
+    if (parts === null || '<>' in parts) return null
+    const { '~form': _form, ...body } = parts
+    return body
+  }
+  // A shadowing member stays opaque: an optional redeclaration could narrow an inherited value.
   const typePart = (type) => {
     const parts = typeParts(unwrap(type))
     return parts === null ? digest(unwrap(type)) : [digest(unwrap(type)), parts]
   }
   const functionParts = (node) => {
+    if (node.params.some((param) => param.decorators?.length)) return null
     const parts = {}
     if (node.typeParameters) parts['<>'] = digest(node.typeParameters)
     let position = 0
@@ -519,23 +677,41 @@ const partsOfOrigin = (origin, ctx) => {
     if (node.returnType) parts['=>'] = typePart(node.returnType.typeAnnotation)
     return parts
   }
+  const memberName = (member) => member.computed || !member.key ? undefined
+    : member.key.type === 'Identifier' ? member.key.name : JSON.stringify(String(member.key.value))
+  const isPick = (type) => type.type === 'TSTypeReference' && type.typeName.type === 'Identifier' &&
+    type.typeName.name === 'Pick' && resolveBinding(module.file, 'Pick', ctx) === null &&
+    type.typeArguments?.params.length === 2
+  // An optional redeclaration can narrow a field the projection already supplies.
+  const disjointPickMembers = (members, projection) => {
+    const names = literalKeys(projection.typeArguments.params[1], module.file, ctx)
+    if (names === null) return false
+    const used = new Set(names)
+    for (const member of members) {
+      if (member === projection) continue
+      if (member.type !== 'TSTypeLiteral') return false
+      for (const field of member.members) {
+        if (field.type !== 'TSPropertySignature' || field.computed) return false
+        const name = field.key.type === 'Identifier' ? field.key.name : String(field.key.value)
+        if (used.has(name)) return false
+        used.add(name)
+      }
+    }
+    return true
+  }
   const memberParts = (members, parts) => {
     for (const member of members) {
       // A quoted key (`'@id'`) is written as JSON so it never reads as a structural key.
-      const name = member.computed
-        ? undefined
-        : member.key?.type === 'Identifier'
-          ? member.key.name
-          : JSON.stringify(String(member.key?.value))
+      const name = memberName(member)
       let key = null
       if (name !== undefined && member.type === 'TSPropertySignature') {
         key = `${member.readonly ? 'readonly ' : ''}${name}${member.optional ? '?' : ''}`
       } else if (name !== undefined && member.type === 'TSMethodSignature' && member.kind === 'method') {
         key = `${name}${member.optional ? '?' : ''}()`
-      }
+      } else if (member.type === 'TSCallSignatureDeclaration') key = '~call'
       if (key === null || key in parts) {
         parts[`~${digest(member)}`] = 1
-      } else if (member.type === 'TSMethodSignature') {
+      } else if (member.type !== 'TSPropertySignature') {
         parts[key] = [digest(member), functionParts(member)]
       } else {
         const annotation = member.typeAnnotation?.typeAnnotation
@@ -544,6 +720,30 @@ const partsOfOrigin = (origin, ctx) => {
     }
     return parts
   }
+  const unionParts = (types) => {
+    const variants = types.map(unwrap)
+    const literalValue = (member) => member.typeAnnotation.typeAnnotation.literal.value
+    const tags = (variant) => variant.type === 'TSTypeLiteral'
+      ? variant.members.filter((member) => member.type === 'TSPropertySignature' &&
+        !member.optional && memberName(member) !== undefined &&
+        member.typeAnnotation?.typeAnnotation.type === 'TSLiteralType' &&
+        ['string', 'number', 'boolean'].includes(typeof literalValue(member)))
+      : []
+    const candidates = tags(variants[0]).map(memberName).filter((name) => {
+      const values = variants.map((variant) => tags(variant).filter((tag) => memberName(tag) === name))
+      if (values.some((matches) => matches.length !== 1)) return false
+      return new Set(values.map(([tag]) => JSON.stringify(literalValue(tag)))).size === variants.length
+    })
+    return Object.fromEntries(variants.map((variant) => {
+      if (candidates.length !== 1) {
+        // An untagged variant keeps its parts, so the comparison can pair it with its successor.
+        const part = typePart(variant)
+        return [`|${digest(variant)}`, Array.isArray(part) ? part : 1]
+      }
+      const tag = tags(variant).find((member) => memberName(member) === candidates[0])
+      return [`|tag:${JSON.stringify([candidates[0], literalValue(tag)])}`, typePart(variant)]
+    }))
+  }
   const typeParts = (type) => {
     switch (type?.type) {
       case 'TSTypeLiteral':
@@ -551,12 +751,56 @@ const partsOfOrigin = (origin, ctx) => {
       case 'TSFunctionType':
         return functionParts(type)
       case 'TSUnionType':
-        return Object.fromEntries(type.types.map((member) => [`|${digest(unwrap(member))}`, 1]))
+        return unionParts(type.types)
+      case 'TSTypeOperator': {
+        const array = unwrap(type.typeAnnotation)
+        return type.operator === 'readonly' && array?.type === 'TSArrayType'
+          ? { '~readonly-array': typePart(array.elementType) } : null
+      }
+      case 'TSTypeReference':
+        // A promise only hands its value out, so its value compares part by part (an inferred
+        // `Promise<{...} | ...>` return); a Pick retains its exact projection as one opaque part.
+        if (type.typeName.type === 'Identifier' && type.typeName.name === 'Promise' &&
+          type.typeArguments?.params.length === 1)
+          return { 'Promise<>': typePart(type.typeArguments.params[0]) }
+        if (type.typeName.type === 'Identifier' && type.typeName.name === 'ReadonlyArray' &&
+          type.typeArguments?.params.length === 1 && resolveBinding(module.file, 'ReadonlyArray', ctx) === null)
+          return { '~readonly-array': typePart(type.typeArguments.params[0]) }
+        if (isPick(type)) return { [`&${digest(type)}`]: 1 }
+        return type.typeArguments ? null : localParts(type.typeName)
+      case 'TSMappedType': {
+        const constraint = type.constraint
+        const indexed = unwrap(type.typeAnnotation)
+        const query = constraint?.type === 'TSTypeOperator' && constraint.operator === 'keyof'
+          ? unwrap(constraint.typeAnnotation) : null
+        const object = unwrap(indexed?.objectType)
+        return type.readonly === '-' && !type.optional && !type.nameType &&
+          query?.type === 'TSTypeQuery' && !query.typeArguments &&
+          object?.type === 'TSTypeQuery' && !object.typeArguments &&
+          query.exprName.type === 'Identifier' && object.exprName.type === 'Identifier' &&
+          query.exprName.name === object.exprName.name && indexed?.type === 'TSIndexedAccessType' &&
+          indexed.indexType.type === 'TSTypeReference' && !indexed.indexType.typeArguments &&
+          indexed.indexType.typeName.name === type.key.name
+          ? localParts(query.exprName, true) : null
+      }
       case 'TSIntersectionType': {
         const parts = {}
-        for (const member of type.types.map(unwrap)) {
-          if (member.type === 'TSTypeLiteral') memberParts(member.members, parts)
-          else parts[`&${digest(member)}`] = 1
+        const members = type.types.map(unwrap)
+        const projection = members.find(isPick)
+        if (projection && !disjointPickMembers(members, projection)) return null
+        for (const member of members) {
+          if (member.type === 'TSTypeLiteral') {
+            memberParts(member.members, parts)
+            continue
+          }
+          const inherited = member.type === 'TSTypeReference' && !member.typeArguments ? localParts(member.typeName) : null
+          if (inherited === null) {
+            parts[`&${digest(member)}`] = 1
+            continue
+          }
+          // An opaque private intersection can project the same names as this one.
+          if (Object.keys(inherited).some((key) => key.startsWith('&') || key in parts)) return null
+          Object.assign(parts, inherited)
         }
         return parts
       }
@@ -564,25 +808,85 @@ const partsOfOrigin = (origin, ctx) => {
         return null
     }
   }
-  const functions = nodes.every((node) => node.type === 'TSDeclareFunction' || node.type === 'FunctionDeclaration')
-  if (functions) {
-    return Object.fromEntries(nodes.map((node, index) => [`@${index}`, [digest(node), functionParts(node)]]))
+  if (mutable && (nodes.length !== 1 || nodes[0].type !== 'VariableDeclaration')) return null
+  if (nodes.every((node) => node.type === 'TSDeclareFunction' || node.type === 'FunctionDeclaration')) {
+    if (nodes.some((node) => node.body || node.async || node.generator)) return null
+    return { '~form': 'function', ...Object.fromEntries(nodes.map((node, index) => [`@${index}`, [digest(node), functionParts(node)]])) }
   }
   if (nodes.length !== 1) return null
   const [node] = nodes
   let parts = null
   if (node.type === 'TSInterfaceDeclaration') {
     parts = {}
-    if (node.extends?.length > 0) parts.extends = digestOf(node.extends.map(digest).join(',')).slice(0, 8)
-    memberParts(node.body.body, parts)
+    const inheritedNames = new Set()
+    for (const [index, parent] of (node.extends ?? []).entries()) {
+      const inherited = parent.typeArguments ? null : localParts(parent.expression)
+      if (inherited === null) {
+        let keys = null
+        if (parent.expression.type === 'Identifier' && parent.expression.name === 'Pick' &&
+            resolveBinding(module.file, 'Pick', ctx) === null && parent.typeArguments?.params.length === 2)
+          keys = literalKeys(parent.typeArguments.params[1], module.file, ctx)
+        else if (parent.expression.type === 'Identifier') {
+          const target = resolveBinding(module.file, parent.expression.name, ctx)
+          if (parent.typeArguments && target?.file) {
+            // Named properties on a local generic interface keep their names under substitution.
+            // The heritage digest binds the entire base and its concrete type arguments.
+            const declarations = readModule(target.file, ctx.modules).declarations.get(target.name)
+            const base = declarations?.length === 1 ? declarations[0] : null
+            if (base?.type === 'TSInterfaceDeclaration' && !base.extends?.length &&
+                base.body.body.every((member) => ['TSPropertySignature', 'TSMethodSignature'].includes(member.type) &&
+                  !member.computed && member.key.type === 'Identifier'))
+              keys = base.body.body.map((member) => member.key.name)
+          } else if (!parent.typeArguments) {
+            const stated = partsOfOrigin(target, ctx, seen)
+            if (stated && Object.keys(stated).every((key) => key === '~form' || /^(readonly )?[A-Za-z_$][\w$]*\??$/.test(key)))
+              keys = Object.keys(stated).filter((key) => key !== '~form').map((key) => key.replace(/^readonly /, '').replace(/\?$/, ''))
+          }
+        }
+        // Any other clause, such as `Omit` over a dependency's props, is read for its member names,
+        // so an own member compares by itself and one redeclaring an inherited name stays an
+        // override. The part binds each dependency declaration read, so a base that changes under
+        // the same clause text still moves it.
+        const read = keys === null ? heritageOf(parent, module.file, ctx) : null
+        if (read !== null) keys = read.keys
+        if (keys === null || keys.some((key) => inheritedNames.has(key))) return null
+        for (const name of keys) inheritedNames.add(name)
+        parts[`extends ${index}`] = read?.reached.length
+          ? digestOf([digest(parent), ...read.reached].join(' ')).slice(0, 8) : digest(parent)
+        continue
+      }
+      if (Object.keys(inherited).some((key) =>
+        !/^(readonly )?[A-Za-z_$][\w$]*\??$/.test(key) || key in parts)) return null
+      Object.assign(parts, inherited)
+      for (const key of Object.keys(inherited)) inheritedNames.add(key.replace(/^readonly /, '').replace(/\?$/, ''))
+    }
+    if (node.extends?.length && node.body.body.some((member) =>
+      member.type !== 'TSPropertySignature' || member.computed || member.key.type !== 'Identifier')) return null
+    // A new override can narrow a value the base already exposes, even when marked optional.
+    // An unchanged override must not obscure an unrelated optional property on this interface.
+    const own = node.body.body.filter((member) => {
+      if (!inheritedNames.has(member.key?.name)) return true
+      parts[`~override ${member.key.name}`] = digest(member)
+      return false
+    })
+    memberParts(own, parts)
   } else if (node.type === 'TSTypeAliasDeclaration') {
     parts = typeParts(unwrap(node.typeAnnotation))
   } else if (node.type === 'VariableDeclaration' && node.declarations.length === 1) {
-    // A function-typed constant is called like a declared function.
+    // A function-typed binding is called like a declared function; its kind still matters.
+    if (node.declarations[0].init || node.declarations[0].definite || node.declarations[0].id.optional) return null
     const type = unwrap(node.declarations[0].id.typeAnnotation?.typeAnnotation)
-    if (type?.type === 'TSFunctionType') return { '@0': [digest(node), functionParts(type)] }
+    if (mutable) {
+      if (node.kind !== 'const' || type?.type !== 'TSTypeLiteral' || type.members.some(
+        (member) => member.type !== 'TSPropertySignature' || member.computed || member.optional || !member.typeAnnotation,
+      )) return null
+      parts = memberParts(type.members.map((member) => ({ ...member, readonly: false })), {})
+    } else if (type?.type === 'TSFunctionType') parts = { '@0': [digest(node), functionParts(type)] }
   }
-  if (parts !== null && node.typeParameters) parts['<>'] = digest(node.typeParameters)
+  if (parts !== null) {
+    parts['~form'] = node.type === 'VariableDeclaration' ? `${node.type}:${node.kind}` : node.type
+    if (node.typeParameters) parts['<>'] = digest(node.typeParameters)
+  }
   return parts
 }
 
@@ -598,7 +902,10 @@ const surfaceOfPackage = (packageDirectory) => {
         `not built: ${missing.map((entry) => entry.subpath).join(', ')}. Build the package first.`,
     )
   }
-  const ctx = { modules: new Map(), exports: new Map(), publicNames: new Map(), shapes: new Map() }
+  const ctx = {
+    modules: new Map(), exports: new Map(), publicNames: new Map(), shapes: new Map(),
+    packageDir, manifest, dependencies: new Map(),
+  }
   // Every public name is read first, because a reference contributes the name a
   // consumer knows the symbol by, and that is only settled once every entry
   // point has been read.
@@ -615,7 +922,6 @@ const surfaceOfPackage = (packageDirectory) => {
   }
   const recorded = {}
   const structure = {}
-  const declaredTypes = {}
   for (const [subpath, names] of perEntry) {
     const stated = {}
     for (const [name, record] of names) {
@@ -625,33 +931,16 @@ const surfaceOfPackage = (packageDirectory) => {
       if (parts !== null) structure[shape] = parts
     }
     recorded[subpath] = stated
-    declaredTypes[subpath] = [...names]
-      .filter(([, record]) => declaredTypeOnly(record.origin, ctx))
-      .map(([name]) => name)
-      .sort()
   }
-  return { surface: { package: manifest.name, entries: recorded, assets, structure }, declaredTypes }
+  return { package: manifest.name, entries: recorded, assets, structure }
 }
 
 const failures = []
 const reports = []
 
-if (typeDeclarations) {
-  // One package per call. `current` says whether the build matches the committed
-  // record, because only a build of that record can vouch for its declarations.
-  const [packageDirectory] = packageDirectories
-  const recordPath = resolve(repoRoot, surfaceRecordPath(packageDirectory.replace(/^\.\/?/, '')))
-  const { surface, declaredTypes } = surfaceOfPackage(packageDirectory)
-  const committed = existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : null
-  process.stdout.write(
-    `${JSON.stringify({ current: committed === formatSurface(surface), declaredTypes })}\n`,
-  )
-  process.exit(0)
-}
-
 for (const packageDirectory of packageDirectories) {
   const recordPath = resolve(repoRoot, surfaceRecordPath(packageDirectory.replace(/^\.\/?/, '')))
-  const { surface } = surfaceOfPackage(packageDirectory)
+  const surface = surfaceOfPackage(packageDirectory)
   const generated = formatSurface(surface)
   const total = Object.values(surface.entries).reduce(
     (sum, names) => sum + Object.keys(names).length,
@@ -665,10 +954,8 @@ for (const packageDirectory of packageDirectories) {
   }
   const committed = existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : null
   if (committed === null) {
-    failures.push(
-      `${displayPath} does not exist. Every publishable package records its export surface ` +
-        'so a change to it can be required to carry a version bump.',
-    )
+    if (requireRecord) failures.push(`${displayPath} does not exist`)
+    else reports.push(`${displayPath}: generated ${total} exports; no committed release record`)
     continue
   }
   if (committed !== generated) {
@@ -685,7 +972,8 @@ for (const packageDirectory of packageDirectories) {
       for (const change of list.slice(0, 20)) lines.push(`  ${label}: ${change}`)
       if (list.length > 20) lines.push(`  ${label}: ...and ${list.length - 20} more`)
     }
-    failures.push(lines.join('\n'))
+    if (requireRecord) failures.push(lines.join('\n'))
+    else reports.push(`${displayPath}: generated ${total} exports; release record differs and will be regenerated by release:prepare`)
     continue
   }
   reports.push(`${displayPath}: ${total} exports across ${Object.keys(surface.entries).length} entry points, record current`)
@@ -698,11 +986,8 @@ if (failures.length > 0) {
       '',
       ...failures,
       '',
-      'Regenerate it in the same change:',
-      `  pnpm run build && pnpm run api:surface`,
-      '',
-      'The record is what check:version-bump compares against the merge base, so a stale',
-      'record lets a new export ship under a version the registry already holds.',
+      'This strict record check is for a release candidate.',
+      'Run pnpm run release:prepare to regenerate the release record.',
     ].join('\n')}\n`,
   )
   process.exit(1)
