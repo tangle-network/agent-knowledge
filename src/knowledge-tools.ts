@@ -103,8 +103,9 @@ function prepareView(chain: readonly OriginatedPage[]) {
   const visibility = reusable
     ? snapshotImmutableVisibility(chain)
     : createKnowledgeVisibilitySnapshot(chain)
+  let brief: ReturnType<typeof prepareKnowledgeBrief> | undefined
   const prepared = {
-    brief: prepareKnowledgeBrief(chain),
+    get brief() { return brief ??= prepareKnowledgeBrief(chain) },
     visibility,
     bytes: encodeKnowledgeVisibilitySnapshot(visibility),
   }
@@ -137,16 +138,19 @@ function publicationFor(origin: PageOrigin, page: KnowledgePage, pageDigest: str
 function buildFeedView(chain: readonly OriginatedPage[], visibility: KnowledgeVisibilitySnapshot) {
   const byKey = new Map<string, { entry: OriginatedPage; pageDigest: string }>()
   const publications: FeedPublication[] = []
+  const citationCounts = new Map<string, number>()
   const versions = new Set<string>()
   for (const visible of visibility.entries) {
     const entry = chain[visible.position]!
     versions.add(feedVersionKey(visible.origin, visible.pageDigest))
+    const reference = feedKey(visible.origin, visible.pageId)
+    citationCounts.set(reference, (citationCounts.get(reference) ?? 0) + 1)
     if (entry.page.path.endsWith('.b64')) continue
     const post = publicationFor(entry.origin, entry.page, visible.pageDigest)
     byKey.set(post.key, { entry, pageDigest: visible.pageDigest })
     publications.push(post)
   }
-  return { byKey, publications, versions }
+  return { byKey, publications, versions, citationCounts }
 }
 
 function feedView(chain: readonly OriginatedPage[], visibility: KnowledgeVisibilitySnapshot) {
@@ -323,7 +327,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
       actorId: actorId!,
       seen: [...new Set([...seen, ...receipt.results.map((result) => feedVersionKey(result.origin, result.pageDigest))])].sort(),
     })
-    if (routed) router!.offered(options.actorId!)
+    if (routed) router!.offered(options.actorId!, receipt.results.map(result => ({ key: feedKey(result.origin, result.path), revision: feedVersionKey(result.origin, result.pageDigest) })))
     return {
       text: brief.text,
       citationIds: brief.citationIds,
@@ -526,8 +530,7 @@ function routedFeedBrief(
     if (input.kinds && !input.kinds.includes(String(page.frontmatter.kind))) continue
     const citationId = formatKnowledgeCitationReference({ pageId: page.id, origin })
     // Duplicate IDs in the same origin are not safely addressable by knowledge_read.
-    const resolved = resolveKnowledgeCitation(chain, parseKnowledgeCitationReference(citationId))
-    if (resolved.status !== 'resolved' || resolved.resolved?.page.path !== page.path) continue
+    if (view.citationCounts.get(feedKey(origin, page.id)) !== 1) continue
     const snippet = page.text.replace(/\s+/g, ' ').trim().slice(0, 240)
     const label = page.invalidation ? ' [REFUTED]' : item.score >= 1.55 ? ' [URGENT ADVISORY]' : ''
     const line = `- [${citationId}]${label} ${page.title.slice(0, 160)} — ${snippet}`
