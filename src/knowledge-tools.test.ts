@@ -70,6 +70,44 @@ async function writePage(storeRoot: string, id: string, body: string) {
 }
 
 describe('createKnowledgeTools', () => {
+  it('feeds new and revised discoveries to independent actors with durable replayable cursors', async () => {
+    const bind = (actorId: string, boundStores = stores) => createKnowledgeTools({
+      stores: boundStores,
+      runId: 'run-a',
+      actorId,
+      retrieverVersion: 'test-feed',
+      recordRetrieval: (receipt) => { recorded.push(receipt) },
+    }).find((tool) => tool.name === 'knowledge_feed')!
+    const feed = async (actor: string, cursor?: string, boundStores = stores) =>
+      await bind(actor, boundStores).handler({
+        question: 'quantum obstruction',
+        limit: 1,
+        ...(cursor === undefined ? {} : { cursor }),
+      }, {}) as { citationIds: string[]; nextCursor: string; receipt: KnowledgeRetrievalReceipt }
+    await call('knowledge_record', { proposal: { path: 'knowledge/a.md', content: '---\nid: a\n---\n# Quantum obstruction\nProof obstruction A.' } })
+    await call('knowledge_record', { proposal: { path: 'knowledge/b.md', content: '---\nid: b\n---\n# Quantum obstruction\nProof obstruction B.' } })
+    const first = await feed('worker-a')
+    expect(first.citationIds).toHaveLength(1)
+    const other = await feed('worker-b')
+    expect(other.citationIds).toEqual(first.citationIds)
+    await expect(feed('worker-b', first.nextCursor)).rejects.toThrow('scope mismatch')
+    const reopened = createRunScopedStores({ root, sharedRoot: shared })
+    const second = await feed('worker-a', first.nextCursor, reopened)
+    expect(second.citationIds).toHaveLength(1)
+    expect(second.citationIds).not.toEqual(first.citationIds)
+    expect((await feed('worker-a', first.nextCursor)).citationIds).toEqual(second.citationIds)
+    expect((await feed('worker-a', second.nextCursor)).citationIds).toEqual([])
+    const revised = first.citationIds[0]!
+    const old = await call('knowledge_read', { pageId: revised }) as { page: { path: string; pageDigest: string } }
+    await call('knowledge_record', {
+      proposal: { path: old.page.path, content: `---\nid: ${revised}\n---\n# Quantum obstruction\nRevised proof with a new obstruction.` },
+      expectedPageDigests: { [old.page.path]: old.page.pageDigest },
+    })
+    const update = await feed('worker-a', second.nextCursor)
+    expect(update.citationIds).toEqual([revised])
+    await assertKnowledgeRetrievalMatchesVisibilityArtifact(update.receipt, (ref) => readFile(new URL(ref.uri)))
+  })
+
   it('persists one exact visibility artifact for concurrent receipts and verifies it after mutation', async () => {
     await writePage(stores.storePath('run-a'), 'budget', 'Retry budget is three attempts.')
     await Promise.all([
