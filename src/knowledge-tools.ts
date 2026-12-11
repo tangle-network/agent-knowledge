@@ -32,6 +32,7 @@ import {
   resolveKnowledgeCitations,
 } from './citation-resolution'
 import {
+  type FeedEdge,
   type FeedPublication,
   KnowledgeFeedRouter,
   type KnowledgeFeedRouterOptions,
@@ -50,6 +51,7 @@ import {
   type KnowledgeVisibilitySnapshot,
   knowledgeVisibilityArtifactRef,
   type OriginatedKnowledgeSearchResult,
+  verifyKnowledgeRetrievalReceipt,
 } from './knowledge-use-receipts'
 import {
   immutablePageDigest,
@@ -330,6 +332,50 @@ const feedCursorSchema = z.strictObject({
 })
 type FeedCursor = z.infer<typeof feedCursorSchema>
 
+function feedReceiptEdges(receipt: KnowledgeRetrievalReceipt): readonly FeedEdge[] {
+  return receipt.results.map((result) => ({
+    subjects: [citationSubject(result.pageId, result.origin), citationSubject(result.pageId)],
+    key: feedKey(result.origin, result.path),
+    revision: feedVersionKey(result.origin, result.pageDigest),
+  }))
+}
+
+/**
+ * Recover the original offer edges only for a cursor presented by its authenticated actor
+ * or named as the input to a later verified feed receipt. The host supplies its retained
+ * receipt and admitted run policy. Receipt creation alone does not establish delivery.
+ */
+export function verifyKnowledgeFeedCursorReceipt(
+  receipt: KnowledgeRetrievalReceipt,
+  scope: {
+    readonly actorId: string
+    readonly runId: string
+    readonly cursor: string
+    readonly policyId: string
+    /** For older unmarked receipts, the host must know this run used only durable routed cursors. */
+    readonly legacyDurable?: boolean
+  },
+): { readonly items: readonly FeedEdge[]; readonly inputCursor: string | null } {
+  const verified = verifyKnowledgeRetrievalReceipt(receipt)
+  const { surface, policy, cursorMode, inputCursor } = verified.attributes
+  if (
+    verified.receiptDigest !== scope.cursor ||
+    !scope.actorId ||
+    verified.actorId !== scope.actorId ||
+    verified.runId !== scope.runId ||
+    surface !== 'knowledge_feed' ||
+    policy !== scope.policyId ||
+    verified.retriever.id !== scope.policyId ||
+    !(cursorMode === 'receipt-digest' || (cursorMode === undefined && scope.legacyDurable === true))
+  ) {
+    throw new Error('Knowledge feed cursor receipt identity, policy or mode mismatch')
+  }
+  return {
+    items: feedReceiptEdges(verified),
+    inputCursor: inputCursor === null ? null : sha256DigestSchema.parse(inputCursor),
+  }
+}
+
 function feedCursorPath(digest: string): string {
   return `.agent-knowledge/feed-cursors/${digest.slice(7)}.json`
 }
@@ -489,6 +535,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
             attributes: {
               surface: 'knowledge_feed',
               inputCursor: input.cursor ?? null,
+              cursorMode: durable ? 'receipt-digest' : 'seen-state',
               policy: routed ? router!.policyId : 'pull-cursor-v1',
             },
           }
@@ -496,11 +543,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
       createdAt: options.now?.(),
     })
     await options.recordRetrieval?.(receipt)
-    const edges = receipt.results.map((result) => ({
-      subjects: [citationSubject(result.pageId, result.origin), citationSubject(result.pageId)],
-      key: feedKey(result.origin, result.path),
-      revision: feedVersionKey(result.origin, result.pageDigest),
-    }))
+    const edges = feedReceiptEdges(receipt)
     const nextCursor = durable
       ? receipt.receiptDigest
       : seen === undefined
