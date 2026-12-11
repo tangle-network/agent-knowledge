@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.11
+
+Hosts restoring an older feed ledger can recover the exact revisions of a presented durable cursor and follow acknowledged input cursors through retained actor-scoped retrieval receipts. New feed receipts identify the cursor mode.
+
 ## 23.0.10
 
 Committed discoveries can route to scoped agent inboxes with retained offers, acknowledgements and bounded classifier work. Hosts can reuse prepared retrieval and persist exact visibility artifacts for additional authorized page sets. A recovered alert request without its original host decision is identified in the publication ledger for coverage reporting.

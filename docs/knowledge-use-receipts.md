@@ -194,6 +194,12 @@ It does **not** prove:
 
 Those claims require Eval findings, artifact checks, paired experiments, novelty/reuse adjudication, and downstream outcome evidence.
 
+## Restoring a presented feed cursor
+
+After restoring a feed ledger from an older backup, a host can recover a missing cursor presented by its authenticated actor. Load the retained receipt by digest from that run's own store, then call `verifyKnowledgeFeedCursorReceipt(receipt, { runId, actorId, cursor, policyId })`. The host supplies the admitted scope and routing policy. The helper verifies the retrieval digest and scope, and returns the same ordered edges used in the live offer, including their citation subjects. It does not mutate the ledger. A host must distinguish a missing offer from a read failure or an existing offer outside the actor's scope before attempting recovery.
+
+Reissue the verified edges through the existing router and acknowledge them on presentation. A non-null `inputCursor` identifies an earlier batch that this actor acknowledged before the verified retrieval was recorded. Follow that link only through retained receipts that pass the same checks. Other receipts can exist before the offer reached its actor and leave delivery unknown. Receipts predating the cursor-mode field require `legacyDurable: true` and host evidence that the run used durable routed feeds exclusively.
+
 ## Trace integration
 
 Both receipts accept canonical Eval `EvidenceRef` values. A Runtime or product adapter should emit a trace event/span containing the receipt digest and retain the receipt itself as an artifact or durable record. The trace is an index into the receipt; it is not a second copy of its truth.
