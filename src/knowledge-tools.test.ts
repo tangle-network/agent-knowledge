@@ -326,7 +326,7 @@ describe('createKnowledgeTools', () => {
     expect(await readdir(pages)).toEqual(before)
   })
 
-  it('advertises and accepts the complete FILE grammar under the configured directory', async () => {
+  it('a second agent can read a recorded FILE from the returned citation after reopening the store', async () => {
     const scoped = createRunScopedStores({ root, pagesDirectory: 'pages' })
     await scoped.init('record-valid')
     const record = createKnowledgeTools({
@@ -345,16 +345,28 @@ describe('createKnowledgeTools', () => {
       '---END---',
       '---END FILE---',
     )
-    expect(await record.handler({ proposal }, {})).toEqual({
-      written: ['pages/glm-b/tmp-format-probe.md'],
-      pageDigests: {
-        'pages/glm-b/tmp-format-probe.md': expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+    const path = 'pages/glm-b/tmp-format-probe.md'
+    const saved = (await record.handler({ proposal }, {})) as {
+      citationIdsByPath: Record<string, string>
+      pageDigest: string
+    }
+    const reader = createKnowledgeTools({
+      stores: createRunScopedStores({ root, pagesDirectory: 'pages' }),
+      runId: 'record-valid',
+      actorId: 'reviewer',
+      retrieverVersion: 'test',
+      pagesDirectory: 'pages',
+      recordRetrieval: (receipt) => {
+        recorded.push(receipt)
       },
-      pageDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
-      removed: [],
-      warnings: [],
-      timing: { lockWaitMs: expect.any(Number), lockHoldMs: expect.any(Number) },
+    }).find((entry) => entry.name === 'knowledge_read')!
+    const pageId = saved.citationIdsByPath[path]!
+    const result = await reader.handler({ pageId }, {})
+    expect(result).toMatchObject({
+      status: 'resolved',
+      page: { path, origin: 'here', pageDigest: saved.pageDigest },
     })
+    expect(recorded[0]!.results[0]!.pageDigest).toBe(saved.pageDigest)
     await expect(
       readFile(join(scoped.storePath('record-valid'), 'pages/glm-b/tmp-format-probe.md'), 'utf8'),
     ).resolves.toBe('probe line one\n')

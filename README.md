@@ -204,6 +204,9 @@ const tools = createKnowledgeTools({
 Pass `proposal: { path, content }` to record a single page with literal Markdown. A text proposal uses complete `---FILE: <page-path>---` / `---END FILE---` blocks, with delimiters on separate lines.
 The tool rejects malformed, unsafe, or empty proposals before writing any pages.
 Each write returns `pageDigests` keyed by written path and `pageDigest` when it writes one page.
+For each Markdown page, pass `citationIdsByPath[path]` as `knowledge_read`'s `pageId` or send it to another agent in this run.
+This local citation uses the page's actual ID, including any explicit front matter ID. It resolves the current page. Compare the digest when you need the exact revision.
+Attachments and deletions have no new page citation. Only a retrieval can produce a retrieval receipt.
 Pass the digest from your last write or `knowledge_read` in `expectedPageDigests[path]` when editing or deleting an existing page.
 The write checks each digest under the store lock.
 A stale edit refuses the whole proposal and names the current digest.
