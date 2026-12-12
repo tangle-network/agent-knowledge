@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.14
+
+`knowledge_record` now returns `citationIdsByPath` for written pages. A worker can pass the exact local citation to a peer or read it directly, including when the page has an explicit ID or shadows a shared page.
+
 ## 23.0.13
 
 With receipt capture enabled, direct page reads now return a retrieval digest that can support a later use declaration. Reads share the search index for exact IDs and reuse the verified visibility artifact across calls.

@@ -683,7 +683,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
 
     tool(
       'knowledge_record',
-      `Write pages into this run's store. For one page, pass proposal { path, content } to keep literal Markdown. For a batch, use complete blocks exactly like:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nUse paths under ${pagesDirectory}/. Both delimiters must be on their own lines. To delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. A write returns pageDigests keyed by path and pageDigest for a single written page. To update or delete a page, pass its last write digest or its knowledge_read digest in expectedPageDigests[path]. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
+      `Write pages into this run's store. Pass citationIdsByPath[path] as knowledge_read pageId or send it to a peer in this run. For one page, pass proposal { path, content } to keep literal Markdown. For a batch, use complete blocks exactly like:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nUse paths under ${pagesDirectory}/. Both delimiters must be on their own lines. To delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. A write returns pageDigests keyed by path and pageDigest for a single written page. To update or delete a page, pass its last write digest or its knowledge_read digest in expectedPageDigests[path]. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
       recordInput,
       async (input) => {
         const parsed = parseKnowledgeProposal(input.proposal, [`${pagesDirectory}/`])
@@ -714,6 +714,14 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         )
         const pageDigests = Object.fromEntries(
           [...writtenPages].map(([path, value]) => [path, value.pageDigest]),
+        )
+        const citationIdsByPath = Object.fromEntries(
+          [...writtenPages]
+            .filter(([path]) => !path.endsWith('.b64'))
+            .map(([path, { page }]) => [
+              path,
+              formatKnowledgeCitationReference({ origin: 'here', pageId: page.id }),
+            ]),
         )
         const { value, timing } = await measureKnowledgeMutation(() =>
           withKnowledgeMutationLabel(holder, () =>
@@ -755,6 +763,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         return {
           ...value,
           pageDigests,
+          citationIdsByPath,
           ...(feedWarning === undefined ? {} : { feedWarning }),
           ...(value.written.length === 1 ? { pageDigest: pageDigests[value.written[0]!] } : {}),
           removed: parsed.deletes,
