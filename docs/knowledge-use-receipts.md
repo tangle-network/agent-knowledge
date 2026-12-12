@@ -235,3 +235,9 @@ For a knowledge-compounding comparison, record separately:
 6. whether the contribution duplicated, verified, extended, corrected, newly applied, or independently discovered the prior result.
 
 This separation prevents final-prose similarity or citation count from masquerading as causal evidence that accumulated knowledge improved research.
+
+## Assignments that arrive after publication
+
+Opening a run feed gives its ranker the same scoped revision reader for new and existing discoveries. A new assignment can enter a waiting batch for the same revision. Explicit recipients, dependencies, counterevidence, admitted global alerts and broadcast retain their direct paths. A classifier may still be in flight when the first read returns. Inspect the next advisory or read again at a later safe boundary.
+
+With a ledger, registration records outstanding decisions in the same transaction as the assignment. A reopened host resolves them from the exact current page and rechecks assignment and revision before delivery. Without a ledger, a standalone router needs a publication reader to rank earlier discoveries. The in-memory posting index does not retain their bodies.
