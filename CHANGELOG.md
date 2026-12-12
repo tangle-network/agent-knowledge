@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.13
+
+With receipt capture enabled, direct page reads now return a retrieval digest that can support a later use declaration. Reads share the search index for exact IDs and reuse the verified visibility artifact across calls.
+
 ## 23.0.12
 
 Classified feeds with an exact publication reader now rank existing discoveries for newcomers. A durable feed records this work at registration, so a restart before the first read preserves outstanding decisions. Waiting readers of one revision can share a bounded classifier call. Direct alerts and dependencies retain priority.

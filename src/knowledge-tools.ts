@@ -6,8 +6,8 @@
  * so no provider vocabulary reaches this package and no knowledge behavior
  * reaches a provider adapter.
  *
- * Every search mints a retrieval receipt. Configured receipt capture also
- * persists the exact visibility snapshot before delivering the receipt.
+ * Every search mints a retrieval receipt. Configured receipt capture includes direct
+ * page reads and persists the exact visibility snapshot before delivering a receipt.
  *
  * Every result carries `timing` in milliseconds: `viewMs` to obtain the current
  * page view, `visibilityMs` to persist a search's snapshot, and for a write
@@ -40,6 +40,8 @@ import {
 import { isMissingFile, readRegularFileWithinRoot, writeFileDurableWithinRoot } from './durable-fs'
 import {
   feedVersionKey,
+  indexKnowledgePages,
+  type KnowledgeBrief,
   type KnowledgeBriefOptions,
   prepareKnowledgeBrief,
 } from './knowledge-brief'
@@ -104,7 +106,7 @@ export interface CreateKnowledgeToolsOptions {
 const preparedViews = new WeakMap<
   readonly OriginatedPage[],
   {
-    brief: ReturnType<typeof prepareKnowledgeBrief>
+    index: ReturnType<typeof indexKnowledgePages>
     visibility: ReturnType<typeof createKnowledgeVisibilitySnapshot>
     bytes: Uint8Array
   }
@@ -117,10 +119,10 @@ function prepareView(chain: readonly OriginatedPage[]) {
   const visibility = reusable
     ? snapshotImmutableVisibility(chain)
     : createKnowledgeVisibilitySnapshot(chain)
-  let brief: ReturnType<typeof prepareKnowledgeBrief> | undefined
+  let index: ReturnType<typeof indexKnowledgePages> | undefined
   const prepared = {
-    get brief() {
-      return (brief ??= prepareKnowledgeBrief(chain))
+    get index() {
+      return (index ??= indexKnowledgePages(chain))
     },
     visibility,
     bytes: encodeKnowledgeVisibilitySnapshot(visibility),
@@ -211,7 +213,7 @@ function buildFeedView(chain: readonly OriginatedPage[], visibility: KnowledgeVi
           ({ origin, page }) => citationCounts.get(feedKey(origin, page.id)) === 1,
         )
         coldBrief = prepareKnowledgeBrief(addressable)
-      } else coldBrief = prepareView(chain).brief
+      } else coldBrief = prepareView(chain).index.brief
       return coldBrief
     },
   }
@@ -332,12 +334,21 @@ const feedCursorSchema = z.strictObject({
 })
 type FeedCursor = z.infer<typeof feedCursorSchema>
 
-function feedReceiptEdges(receipt: KnowledgeRetrievalReceipt): readonly FeedEdge[] {
-  return receipt.results.map((result) => ({
+function receiptEdge(
+  result: Pick<
+    KnowledgeRetrievalReceipt['results'][number],
+    'pageId' | 'origin' | 'path' | 'pageDigest'
+  >,
+): FeedEdge {
+  return {
     subjects: [citationSubject(result.pageId, result.origin), citationSubject(result.pageId)],
     key: feedKey(result.origin, result.path),
     revision: feedVersionKey(result.origin, result.pageDigest),
-  }))
+  }
+}
+
+function feedReceiptEdges(receipt: KnowledgeRetrievalReceipt): readonly FeedEdge[] {
+  return receipt.results.map(receiptEdge)
 }
 
 /**
@@ -446,6 +457,38 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
     router.register(options.actorId, interest)
   }
 
+  const capture = async (
+    prepared: ReturnType<typeof prepareView>,
+    brief: Pick<KnowledgeBrief, 'question' | 'retrieverConfigDigest' | 'results'> & {
+      readonly retrieverId: string
+    },
+    attributes: KnowledgeRetrievalReceipt['attributes'] = {},
+  ) => {
+    const { visibility, bytes } = prepared
+    const persisting = performance.now()
+    const visibilityArtifact = options.recordRetrieval
+      ? await persistVisibility(stores.storePath(runId), visibility, bytes)
+      : undefined
+    const visibilityMs = elapsedSince(persisting)
+    const receipt = createKnowledgeRetrievalReceipt({
+      runId,
+      ...(options.actorId === undefined ? {} : { actorId: options.actorId }),
+      query: brief.question,
+      retriever: {
+        id: brief.retrieverId,
+        version: options.retrieverVersion,
+        configDigest: brief.retrieverConfigDigest,
+      },
+      visibility,
+      ...(visibilityArtifact ? { visibilityArtifact } : {}),
+      results: brief.results,
+      attributes,
+      createdAt: options.now?.(),
+    })
+    await options.recordRetrieval?.(receipt)
+    return { receipt, visibilityMs }
+  }
+
   const retrieve = async (input: z.infer<typeof feedInput>, feed = false) => {
     const routed = feed && router !== undefined && scope !== undefined && interest !== undefined
     if (routed && input.question !== undefined) {
@@ -492,7 +535,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           generation,
           seen!,
         )
-      : prepared.brief(
+      : prepared.index.brief(
           question,
           {
             ...options.brief,
@@ -512,37 +555,18 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           },
           seen,
         )
-    const visibility = prepared.visibility
-    const persisting = performance.now()
-    const visibilityArtifact = options.recordRetrieval
-      ? await persistVisibility(stores.storePath(runId), visibility, prepared.bytes)
-      : undefined
-    const visibilityMs = elapsedSince(persisting)
-    const receipt = createKnowledgeRetrievalReceipt({
-      runId,
-      ...(options.actorId === undefined ? {} : { actorId: options.actorId }),
-      query: brief.question,
-      retriever: {
-        id: brief.retrieverId,
-        version: options.retrieverVersion,
-        configDigest: brief.retrieverConfigDigest,
-      },
-      visibility,
-      ...(visibilityArtifact ? { visibilityArtifact } : {}),
-      results: brief.results,
-      ...(feed
+    const { receipt, visibilityMs } = await capture(
+      prepared,
+      brief,
+      feed
         ? {
-            attributes: {
-              surface: 'knowledge_feed',
-              inputCursor: input.cursor ?? null,
-              cursorMode: durable ? 'receipt-digest' : 'seen-state',
-              policy: routed ? router!.policyId : 'pull-cursor-v1',
-            },
+            surface: 'knowledge_feed',
+            inputCursor: input.cursor ?? null,
+            cursorMode: durable ? 'receipt-digest' : 'seen-state',
+            policy: routed ? router!.policyId : 'pull-cursor-v1',
           }
-        : {}),
-      createdAt: options.now?.(),
-    })
-    await options.recordRetrieval?.(receipt)
+        : {},
+    )
     const edges = feedReceiptEdges(receipt)
     const nextCursor = durable
       ? receipt.receiptDigest
@@ -597,40 +621,62 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         const started = performance.now()
         const { chain, timing } = await loadKnowledgeToolChain(stores, runId)
         const viewMs = elapsedSince(started)
+        const reference = parseKnowledgeCitationReference(input.pageId)
+        const view = options.recordRetrieval ? prepareView(chain) : undefined
         const resolution = resolveKnowledgeCitation(
-          chain,
-          parseKnowledgeCitationReference(input.pageId),
+          view ? (view.index.byId.get(reference.pageId) ?? []) : chain,
+          reference,
         )
+        const { resolved, status } = resolution
+        const recorded = view
+          ? await capture(
+              view,
+              {
+                question: input.pageId,
+                retrieverId: 'citation-v1',
+                retrieverConfigDigest: canonicalCandidateDigest({
+                  resolution: 'exact-origin-and-id',
+                }),
+                results: resolved
+                  ? [
+                      {
+                        ...resolved,
+                        rank: 1,
+                        score: 1,
+                        normalizedScore: 1,
+                        rrfScore: 0,
+                        snippet: toUSVString(resolved.page.text.slice(0, 240)),
+                        reasons: ['exact-citation'],
+                      },
+                    ]
+                  : [],
+              },
+              { surface: 'knowledge_read', status },
+            )
+          : undefined
         const digestOf = isKnowledgeToolChain(chain) ? immutablePageDigest : knowledgePageDigest
-        if (router && interest !== undefined && resolution.resolved) {
-          const { origin, page } = resolution.resolved
-          router.observe(options.actorId!, [
-            {
-              key: feedKey(origin, page.path),
-              revision: feedVersionKey(origin, digestOf(page)),
-              subjects: [citationSubject(page.id, origin), citationSubject(page.id)],
-            },
-          ])
-        }
+        const page = resolved
+          ? {
+              pageId: resolved.page.id,
+              origin: resolved.origin,
+              path: resolved.page.path,
+              title: resolved.page.title,
+              pageDigest: recorded?.receipt.results[0]?.pageDigest ?? digestOf(resolved.page),
+              text: resolved.page.text,
+            }
+          : null
+        if (router && interest !== undefined && page)
+          router.observe(options.actorId!, [receiptEdge(page)])
         return {
-          status: resolution.status,
-          page:
-            resolution.resolved === undefined
-              ? null
-              : {
-                  pageId: resolution.resolved.page.id,
-                  origin: resolution.resolved.origin,
-                  path: resolution.resolved.page.path,
-                  title: resolution.resolved.page.title,
-                  pageDigest: digestOf(resolution.resolved.page),
-                  text: resolution.resolved.page.text,
-                },
+          status,
+          page,
+          ...(recorded && { retrievalReceiptDigest: recorded.receipt.receiptDigest }),
           candidates: resolution.candidates.map((candidate) => ({
             pageId: candidate.pageId,
             origin: candidate.origin,
             path: candidate.page.path,
           })),
-          timing: { viewMs, ...timing },
+          timing: { viewMs, ...timing, ...(recorded && { visibilityMs: recorded.visibilityMs }) },
         }
       },
     ),
@@ -864,8 +910,9 @@ function tool<Schema extends z.ZodType>(
  * writer or restarts a reader. Stored bytes are compared before reuse; this process skips the
  * comparison only while the file keeps the identity it had when last compared.
  */
-const verifiedArtifacts = new Map<string, string>()
-const persisting = new Map<string, Promise<void>>()
+type ArtifactRef = ReturnType<typeof knowledgeVisibilityArtifactRef>
+const verifiedArtifacts = new Map<string, { identity: string; ref: ArtifactRef }>()
+const persisting = new Map<string, Promise<ArtifactRef>>()
 const MAX_VERIFIED_ARTIFACTS = 1024
 
 /** Persist an exact visibility snapshot alongside retrieval receipts in a host-owned store. */
@@ -884,38 +931,52 @@ async function persistVisibility(
   const path = `.agent-knowledge/retrieval-visibility/${snapshot.snapshotDigest.replace('sha256:', '')}.json`
   const absolute = join(root, path)
   const identity = await fileIdentity(absolute)
-  if (identity === undefined || verifiedArtifacts.get(absolute) !== identity) {
-    let pending = persisting.get(absolute)
-    if (!pending) {
-      pending = ensureArtifact(root, path, absolute, bytes).finally(() =>
-        persisting.delete(absolute),
-      )
-      persisting.set(absolute, pending)
-    }
-    await pending
+  const cached = verifiedArtifacts.get(absolute)
+  if (cached && cached.identity === identity) return cached.ref
+  let pending = persisting.get(absolute)
+  if (!pending) {
+    pending = ensureArtifact(root, path, absolute, bytes, identity).finally(() =>
+      persisting.delete(absolute),
+    )
+    persisting.set(absolute, pending)
   }
-  return knowledgeVisibilityArtifactRef({ uri: pathToFileURL(absolute).href, bytes })
+  return pending
 }
 
-async function ensureArtifact(root: string, path: string, absolute: string, bytes: Uint8Array) {
-  const identity = await fileIdentity(absolute)
-  if (identity !== undefined && verifiedArtifacts.get(absolute) === identity) return
-  try {
+async function ensureArtifact(
+  root: string,
+  path: string,
+  absolute: string,
+  bytes: Uint8Array,
+  before?: string,
+) {
+  const compare = async () => {
     const existing = await readRegularFileWithinRoot(root, path)
     if (!existing.bytes.equals(bytes)) {
       throw new Error('stored knowledge visibility artifact does not match its content identity')
     }
+  }
+  try {
+    await compare()
   } catch (error) {
     if (!isMissingFile(error)) throw error
     await writeFileDurableWithinRoot(root, path, Buffer.from(bytes))
   }
   const verified = await fileIdentity(absolute)
-  if (verified === undefined) return
+  if (!verified) throw new Error('knowledge visibility artifact unavailable after persistence')
+  // Never associate bytes read before a rename with the replacement file, including on first write.
+  if (before !== verified) {
+    await compare()
+    if (verified !== (await fileIdentity(absolute)))
+      throw new Error('knowledge visibility artifact changed during verification')
+  }
+  const ref = knowledgeVisibilityArtifactRef({ uri: pathToFileURL(absolute).href, bytes })
   verifiedArtifacts.delete(absolute)
-  verifiedArtifacts.set(absolute, verified)
+  verifiedArtifacts.set(absolute, { identity: verified, ref })
   if (verifiedArtifacts.size > MAX_VERIFIED_ARTIFACTS) {
     verifiedArtifacts.delete(verifiedArtifacts.keys().next().value!)
   }
+  return ref
 }
 
 async function fileIdentity(path: string): Promise<string | undefined> {
