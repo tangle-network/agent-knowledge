@@ -117,7 +117,6 @@ interface Recipient {
   terms: Set<string>
   queue: Map<string, RoutedFeedItem>
   arrivals: Set<string>
-  backfillAfter?: number
   lastGlobal: number
   lastNudge: number
   reviewedKeys: Set<string>
@@ -193,7 +192,7 @@ export class KnowledgeFeedRouter {
   #changes: FeedLedgerChange[] | undefined
   #failure: Error | undefined
   #closed = false
-  #cold = false
+  #coldThrough = 0
   readonly #controllers = new Set<AbortController>()
   #sequence = 0
   #active = 0
@@ -285,7 +284,6 @@ export class KnowledgeFeedRouter {
       generation: ++this.#sequence,
       terms: this.#tokens(compact),
       queue: new Map(),
-      backfillAfter: retained?.after ?? 0,
       arrivals: new Set(),
       lastNudge: -Infinity,
       lastGlobal: 0,
@@ -346,7 +344,32 @@ export class KnowledgeFeedRouter {
       if (!keys || (this.#posts.size >= 64 && keys.size > this.#posts.size * 0.9)) continue
       for (const key of keys) seed.add(key)
     }
-    // Seed from the current board, without replaying every historical event.
+    const after = retained?.after ?? 0
+    const { history, ledger, broadcast, classify, loadPublication } = this.#options
+    const ranked = classify && !broadcast && (history || loadPublication)
+    const consider = (post: PublicationState, score: number) => {
+      const { revision } = post.publication
+      if (ranked) {
+        if (actor.acknowledged.has(revision) || ledger?.acknowledged(actorId, revision)) return
+        if (score > 0) this.#stats.candidatePairs++
+        this.#route(post, [{ actorId, context: compact, generation: actor.generation, score }])
+      } else if (score >= NORMAL) {
+        this.#enqueue(actorId, post, score, broadcast ? 'broadcast' : 'interest')
+      }
+    }
+    // Bound vocabulary-disjoint exploration just as for a new publication.
+    if (ranked) {
+      let inspected = 0
+      let sampled = 0
+      for (const { publication, sequence } of this.#posts.values()) {
+        if (++inspected > 8 || sampled === 2) break
+        if (sequence <= after || publication.globalAlert || publication.authorId === actorId)
+          continue
+        if (seed.has(publication.key)) continue
+        seed.add(publication.key)
+        sampled++
+      }
+    }
     for (const key of seed) {
       const post = this.#posts.get(key)!
       if (
@@ -356,14 +379,18 @@ export class KnowledgeFeedRouter {
       )
         continue
       const priority = post.priorities?.get(actorId)
-      const score = priority?.score ?? (this.#options.broadcast ? 1 : this.#score(post, actor))
-      if (score >= NORMAL)
-        this.#enqueue(
-          actorId,
-          post,
-          score,
-          priority?.reason ?? (this.#options.broadcast ? 'broadcast' : 'interest'),
-        )
+      if (priority) this.#enqueue(actorId, post, priority.score, priority.reason)
+      else consider(post, broadcast ? 1 : this.#score(post, actor))
+    }
+    // Commit backfill with the context watermark. A restart before the first
+    // read must not turn an unexamined assignment into a completed one.
+    if (history && ledger && after < this.#coldThrough) {
+      for (const publication of history.candidates(compact, this.#queueLimit)) {
+        if (this.#posts.has(publication.key) || publication.authorId === actorId) continue
+        const sequence = ledger.publicationSequence(publication.key, publication.revision)
+        if (sequence !== undefined && sequence > after)
+          consider({ publication, sequence, terms: [] }, 1)
+      }
     }
   }
 
@@ -438,7 +465,7 @@ export class KnowledgeFeedRouter {
       publication.revision,
     )
     if (this.#options.history && retainedSequence !== undefined && !previous) {
-      this.#cold = true
+      this.#coldThrough = Math.max(this.#coldThrough, retainedSequence)
       return
     }
     if (previous || retainedSequence === undefined) this.remove(publication.key)
@@ -511,8 +538,9 @@ export class KnowledgeFeedRouter {
       priorities: priorities.size ? priorities : undefined,
     }
     if (this.#options.history && this.#posts.size >= 4096) {
-      this.#cold = true
-      this.#forget(this.#posts.values().next().value!)
+      const oldest = this.#posts.values().next().value!
+      this.#coldThrough = Math.max(this.#coldThrough, oldest.sequence)
+      this.#forget(oldest)
     }
     this.#posts.set(publication.key, post)
     this.#stats.published++
@@ -578,10 +606,14 @@ export class KnowledgeFeedRouter {
         sampled++
       }
     }
+    this.#route(post, selected, compact)
+  }
+
+  #route(post: PublicationState, selected: ScoredCandidate[], publication?: FeedPublication): void {
     this.#stats.shortlistedPairs += selected.length
     if (selected.length === 0) return
     if (!this.#options.classify)
-      this.#apply({ post, publication: compact, candidates: selected }, undefined, 'interest')
+      this.#apply({ post, publication, candidates: selected }, undefined, 'interest')
     else
       for (let offset = 0; offset < selected.length; offset += this.#classifierBatchSize) {
         const batch = selected.slice(offset, offset + this.#classifierBatchSize)
@@ -590,19 +622,36 @@ export class KnowledgeFeedRouter {
             kind: 'classify',
             actorId: candidate.actorId,
             item: {
-              key: compact.key,
-              revision: compact.revision,
+              key: post.publication.key,
+              revision: post.publication.revision,
               score: candidate.score,
               reason: 'interest',
-              sequence,
+              sequence: post.sequence,
             },
           })
         }
-        this.#schedule({ post, publication: compact, candidates: batch })
+        this.#schedule({ post, publication, candidates: batch })
       }
   }
 
   #schedule(job: RouteJob): void {
+    // Workers often arrive together. Only extend a waiting batch for the same
+    // exact input, never one already submitted to the decision provider.
+    if (job.candidates.length === 1) {
+      const candidate = job.candidates[0]!
+      const waiting = this.#jobs.find(
+        (queued) =>
+          queued.post.sequence === job.post.sequence &&
+          queued.post.publication.key === job.post.publication.key &&
+          queued.post.publication.revision === job.post.publication.revision &&
+          queued.candidates.length < this.#classifierBatchSize &&
+          !queued.candidates.some((c) => c.actorId === candidate.actorId),
+      )
+      if (waiting) {
+        waiting.candidates.push(candidate)
+        return
+      }
+    }
     if (this.#jobs.length >= this.#backlog) {
       this.#stats.fallbackCalls++
       this.#apply(job, undefined, 'fallback')
@@ -738,7 +787,11 @@ export class KnowledgeFeedRouter {
             !this.#current(job.post)
           )
             throw new Error('Stale classifier job')
-          return classify(publication, job.candidates, controller.signal)
+          const current = job.candidates.filter(
+            (candidate) =>
+              this.#recipients.get(candidate.actorId)?.generation === candidate.generation,
+          )
+          return current.length ? classify(publication, current, controller.signal) : {}
         })
         .then((scores) => {
           if (decided) return
@@ -836,28 +889,6 @@ export class KnowledgeFeedRouter {
     if (!actor) return []
     if (!Number.isInteger(limit) || limit < 1) return []
     const count = Math.min(limit, this.#queueLimit)
-    const history = this.#options.history
-    if (this.#cold && history && actor.backfillAfter !== undefined) {
-      this.#batch(() => {
-        const after = actor.backfillAfter!
-        for (const publication of history.candidates(actor.context, this.#queueLimit)) {
-          if (this.#posts.has(publication.key) || publication.authorId === actorId) continue
-          const sequence = this.#options.ledger!.publicationSequence(
-            publication.key,
-            publication.revision,
-          )
-          if (sequence === undefined || sequence <= after) continue
-          this.#admit(actorId, {
-            key: publication.key,
-            revision: publication.revision,
-            sequence,
-            score: 1,
-            reason: this.#options.broadcast ? 'broadcast' : 'interest',
-          })
-        }
-        delete actor.backfillAfter
-      })
-    }
     if (this.#options.ledger) {
       return this.#options.ledger.pending(actorId, actor.context, count)?.items ?? []
     }

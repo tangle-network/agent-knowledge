@@ -236,17 +236,17 @@ export async function openRunKnowledgeFeed(
   const initial = await loadKnowledgeToolChain(stores, runId)
   let chain = initial.chain
   let visibility = prepareView(chain).visibility
+  const find = (key: string) => {
+    const current = feedView(chain, visibility).byKey.get(key)
+    return current && publicationFor(current.entry.origin, current.entry.page, current.pageDigest)
+  }
   const router = new KnowledgeFeedRouter({
     ...options,
     tokenize: tokenizeText,
+    loadPublication: async ({ key }) => find(key),
     ...(options.ledger && {
       history: {
-        find(key: string) {
-          const current = feedView(chain, visibility).byKey.get(key)
-          return (
-            current && publicationFor(current.entry.origin, current.entry.page, current.pageDigest)
-          )
-        },
+        find,
         *candidates(context: string, limit: number) {
           if (options.broadcast) {
             yield* feedView(chain, visibility).publications()

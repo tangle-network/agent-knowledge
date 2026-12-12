@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.12
+
+Classified feeds with an exact publication reader now rank existing discoveries for newcomers. A durable feed records this work at registration, so a restart before the first read preserves outstanding decisions. Waiting readers of one revision can share a bounded classifier call. Direct alerts and dependencies retain priority.
+
 ## 23.0.11
 
 Hosts restoring an older feed ledger can recover the exact revisions of a presented durable cursor and follow acknowledged input cursors through retained actor-scoped retrieval receipts. New feed receipts identify the cursor mode.
