@@ -64,7 +64,10 @@ The artifact reference is optional at this contract layer: a caller that retains
 
 When `createKnowledgeTools` has a `recordRetrieval` sink, it persists canonical visibility bytes before calling that sink.
 It stores artifacts under the run's `.agent-knowledge/retrieval-visibility/` directory and attaches a `file:` artifact locator to each receipt.
-Searches over the same view reuse that artifact, including concurrent searches.
+Searches, feed polls and direct reads over the same view reuse that artifact, including concurrent requests.
+
+A captured `knowledge_read` returns `retrievalReceiptDigest`. Its receipt identifies the requested citation, the actor supplied by the host and the visible revisions. The `knowledge_read` surface records `resolved`, `ambiguous` or `missing` in `attributes.status`. A resolved read has one exact result at rank 1, with match score 1 and no reciprocal rank contribution. A missing or ambiguous lookup has zero results. A direct read neither advances an inbox cursor nor acknowledges an offer. To verify subsequent use, join the digest and result rank to the ordinary use receipt.
+
 Artifacts are written without the store's mutation lock and without moving its epoch, so a search never blocks a writer or restarts a reader.
 Changed views receive different artifacts.
 A persistence failure or conflicting stored bytes prevents receipt delivery.

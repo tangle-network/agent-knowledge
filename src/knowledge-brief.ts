@@ -111,6 +111,11 @@ export function feedVersionKey(origin: string, pageDigest: string): string {
 
 /** Prepare an authorized, fixed page set once and rank multiple questions against it. */
 export function prepareKnowledgeBrief(visiblePages: readonly OriginatedPage[]) {
+  return indexKnowledgePages(visiblePages).brief
+}
+
+/** The same exact-id candidates serve direct reads and search. A read needs no lexical index. */
+export function indexKnowledgePages(visiblePages: readonly OriginatedPage[]) {
   if (!Array.isArray(visiblePages)) {
     throw new TypeError('knowledge brief requires the visible pages')
   }
@@ -122,6 +127,19 @@ export function prepareKnowledgeBrief(visiblePages: readonly OriginatedPage[]) {
     matches.push(entry)
     byId.set(entry.page.id, matches)
   }
+  let rank: ReturnType<typeof prepareRanking> | undefined
+  return {
+    byId,
+    get brief() {
+      return (rank ??= prepareRanking(visiblePages, byId))
+    },
+  }
+}
+
+function prepareRanking(
+  visiblePages: readonly OriginatedPage[],
+  byId: ReadonlyMap<KnowledgeId, OriginatedPage[]>,
+) {
   const qualified = (entry: OriginatedPage) =>
     formatKnowledgeCitationReference({ pageId: entry.page.id, origin: entry.origin })
   const originals = new Map<KnowledgePage, OriginatedPage>()
