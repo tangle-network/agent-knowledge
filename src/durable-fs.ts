@@ -12,10 +12,12 @@ import {
 } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
-const DIRECTORY_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
+const OPEN_DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY
+const DIRECTORY_FLAGS = OPEN_DIRECTORY | constants.O_NOFOLLOW
 const CREATE_FILE_FLAGS =
   constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW
-const READ_FILE_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW
+// A replaced FIFO must reach the file-type check without waiting for a writer.
+const READ_FILE_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 export interface RegularFileSnapshot {
   bytes: Buffer
@@ -28,30 +30,36 @@ export async function writeFileDurable(
   options: { encoding?: BufferEncoding; mode?: number } = {},
 ): Promise<void> {
   const directory = dirname(path)
-  await mkdir(directory, { recursive: true })
-  await withDirectoryHandle(directory, async (handle, anchoredDirectory) => {
-    const target = resolve(anchoredDirectory, basename(path))
-    const existingMode = await regularFileModeOrUndefined(target)
-    const requestedMode = options.mode ?? existingMode
-    const temporary = resolve(anchoredDirectory, `.${basename(path)}.${randomUUID()}.tmp`)
-    let temporaryHandle: FileHandle | undefined
+  if (!isOpenDirectory(directory)) await mkdir(directory, { recursive: true })
+  await withDirectoryHandle(directory, (handle, parent) =>
+    replaceFile(handle, resolve(parent, basename(path)), data, options),
+  )
+}
+
+async function replaceFile(
+  handle: FileHandle,
+  target: string,
+  data: string | Buffer,
+  options: { encoding?: BufferEncoding; mode?: number },
+): Promise<void> {
+  const existingMode = await regularFileModeOrUndefined(target)
+  const requestedMode = options.mode ?? existingMode
+  const temporary = resolve(dirname(target), `.${basename(target)}.${randomUUID()}.tmp`)
+  const temporaryHandle = await open(temporary, CREATE_FILE_FLAGS, requestedMode ?? 0o666)
+  try {
     try {
-      temporaryHandle = await open(temporary, CREATE_FILE_FLAGS, requestedMode ?? 0o666)
-      await temporaryHandle.writeFile(
-        data,
-        options.encoding === undefined ? undefined : { encoding: options.encoding },
-      )
+      await temporaryHandle.writeFile(data, options.encoding)
       if (requestedMode !== undefined) await temporaryHandle.chmod(requestedMode)
       await temporaryHandle.sync()
-      await temporaryHandle.close()
-      temporaryHandle = undefined
-      await rename(temporary, target)
-      await syncDirectoryHandle(handle)
     } finally {
-      await temporaryHandle?.close().catch(() => undefined)
-      await rm(temporary, { force: true }).catch(() => undefined)
+      await temporaryHandle.close()
     }
-  })
+    await rename(temporary, target)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
+  await syncDirectoryHandle(handle)
 }
 
 export async function writeJsonDurable(path: string, value: unknown): Promise<void> {
@@ -64,7 +72,9 @@ export async function writeFileDurableWithinRoot(
   data: string | Buffer,
   options: { encoding?: BufferEncoding; mode?: number } = {},
 ): Promise<void> {
-  await withSafeDescendant(root, relativePath, (path) => writeFileDurable(path, data, options))
+  await withFileParent(root, relativePath, true, (target, handle) =>
+    replaceFile(handle, target, data, options),
+  )
 }
 
 export async function writeJsonDurableWithinRoot(
@@ -115,16 +125,25 @@ export async function withSafeDescendant<T>(
   relativePath: string,
   use: (path: string) => Promise<T> | T,
 ): Promise<T> {
-  const normalized = normalizeRelativePath(relativePath)
-  const parts = normalized.split('/')
-  const filename = parts.pop()!
-  const directory = await openSafeDirectoryTree(root, parts.join('/'), true)
-  try {
-    const target = resolve(anchoredDirectoryPath(directory.handle, directory.path), filename)
+  return withFileParent(root, relativePath, true, async (target) => {
     await regularFileModeOrUndefined(target)
-    return await use(target)
+    return use(target)
+  })
+}
+
+async function withFileParent<T>(
+  root: string,
+  relativePath: string,
+  create: boolean,
+  use: (target: string, handle: FileHandle) => Promise<T> | T,
+): Promise<T> {
+  const parts = normalizeRelativePath(relativePath).split('/')
+  const filename = parts.pop()!
+  const { handle, path } = await openSafeDirectoryTree(root, parts.join('/'), create)
+  try {
+    return await use(resolve(anchoredDirectoryPath(handle, path), filename), handle)
   } finally {
-    await directory.handle.close()
+    await handle.close()
   }
 }
 
@@ -164,17 +183,7 @@ export async function readRegularFileWithinRoot(
   root: string,
   relativePath: string,
 ): Promise<RegularFileSnapshot> {
-  const normalized = normalizeRelativePath(relativePath)
-  const parts = normalized.split('/')
-  const filename = parts.pop()!
-  const directory = await openSafeDirectoryTree(root, parts.join('/'), false)
-  try {
-    return await readRegularFileNoFollow(
-      resolve(anchoredDirectoryPath(directory.handle, directory.path), filename),
-    )
-  } finally {
-    await directory.handle.close()
-  }
+  return withFileParent(root, relativePath, false, readRegularFileNoFollow)
 }
 
 export async function listRegularFilesWithinRoot(
@@ -283,11 +292,16 @@ async function openSafeDirectoryTree(
   relativePath: string,
   create: boolean,
 ): Promise<{ handle: FileHandle; path: string }> {
-  if (create) await mkdir(root, { recursive: true })
-  const resolvedRoot = isKernelAnchoredPath(root) ? root : await realpath(root)
   const normalized = relativePath === '' ? '' : normalizeRelativePath(relativePath)
-  let currentPath = resolvedRoot
-  let currentHandle = await openDirectory(resolvedRoot)
+  let currentPath = root
+  if (!isKernelAnchoredPath(root)) {
+    currentPath = await realpath(root).catch(async (error: unknown) => {
+      if (!create || !isMissingFile(error)) throw error
+      await mkdir(root, { recursive: true })
+      return realpath(root)
+    })
+  } else if (create && !isOpenDirectory(root)) await mkdir(root, { recursive: true })
+  let currentHandle = await openDirectory(currentPath)
   try {
     for (const part of normalized.split('/').filter(Boolean)) {
       const anchoredParent = anchoredDirectoryPath(currentHandle, currentPath)
@@ -296,18 +310,14 @@ async function openSafeDirectoryTree(
       try {
         childHandle = await openDirectory(childPath)
       } catch (error) {
-        if (!create || !isMissingFile(error)) throw unsafeDirectoryError(childPath, error)
-        let created = false
-        try {
-          await mkdir(childPath)
-          created = true
-        } catch (mkdirError) {
-          if ((mkdirError as NodeJS.ErrnoException | null)?.code !== 'EEXIST') throw mkdirError
-        }
-        childHandle = await openDirectory(childPath).catch((openError: unknown) => {
-          throw unsafeDirectoryError(childPath, openError)
-        })
-        if (created) await syncDirectoryHandle(currentHandle)
+        if (!create || !isMissingFile(error)) throw error
+        await mkdir(childPath).then(
+          () => syncDirectoryHandle(currentHandle),
+          (mkdirError: unknown) => {
+            if ((mkdirError as NodeJS.ErrnoException | null)?.code !== 'EEXIST') throw mkdirError
+          },
+        )
+        childHandle = await openDirectory(childPath)
       }
       await currentHandle.close()
       currentHandle = childHandle
@@ -320,18 +330,23 @@ async function openSafeDirectoryTree(
   }
 }
 
+function isOpenDirectory(path: string): boolean {
+  return process.platform === 'linux' && /^\/proc\/self\/fd\/\d+$/.test(path)
+}
+
 async function openDirectory(path: string): Promise<FileHandle> {
-  const isKernelDescriptor = /^\/proc\/self\/fd\/\d+$/.test(path)
-  if (!isKernelDescriptor) {
-    const entry = await lstat(path)
-    if (entry.isSymbolicLink() || !entry.isDirectory()) {
-      throw new Error(`knowledge path has an unsafe directory: ${path}`)
-    }
+  // Linux enforces both checks on the open itself. Follow only an exact descriptor,
+  // never the child component of a path anchored to a descriptor.
+  const portable = process.platform !== 'linux'
+  if (portable && !(await lstat(path)).isDirectory()) {
+    throw new Error(`knowledge path has an unsafe directory: ${path}`)
   }
-  const flags = isKernelDescriptor ? constants.O_RDONLY | constants.O_DIRECTORY : DIRECTORY_FLAGS
-  const handle = await open(path, flags)
-  const entry = await handle.stat()
-  if (!entry.isDirectory()) {
+  const handle = await open(path, isOpenDirectory(path) ? OPEN_DIRECTORY : DIRECTORY_FLAGS).catch(
+    (error: unknown) => {
+      throw unsafeDirectoryError(path, error)
+    },
+  )
+  if (portable && !(await handle.stat()).isDirectory()) {
     await handle.close()
     throw new Error(`knowledge path has an unsafe directory: ${path}`)
   }

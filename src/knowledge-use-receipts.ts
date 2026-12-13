@@ -15,8 +15,8 @@ import {
   nonEmpty,
   normalizeVisibilityArtifact,
   normalizeVisibilityRef,
+  rememberVerifiedArtifact,
   type VisibilityIndex,
-  validateKnowledgePage,
   validateOrigin,
   visibilityIdentity,
   visibilityIndexOf,
@@ -404,6 +404,10 @@ export function assertKnowledgeRetrievalMatchesVisibility(
   assertReceiptJoinsVisibility(receipt, index)
 }
 
+// Keep only weak references to fully verified values. Every caller must still load
+// the artifact in its own scope and prove the exact bytes before this lookup.
+const decodedArtifacts = new Map<string, WeakRef<KnowledgeVisibilitySnapshot>>()
+
 /**
  * Load the snapshot artifact the receipt references, prove the stored bytes
  * match the reference, and prove every returned result occurs in the decoded
@@ -418,7 +422,8 @@ export async function assertKnowledgeRetrievalMatchesVisibilityArtifact(
   if (typeof loadArtifact !== 'function') {
     throw new TypeError('knowledge visibility artifact loader must be a function')
   }
-  const reference = receipt.visibility
+  const originalDigest = receipt.receiptDigest
+  const reference = normalizeVisibilityRef(receipt.visibility)
   if (reference.artifact === undefined) {
     throw new KnowledgeVisibilityUnavailableError({
       reason: 'no-artifact-reference',
@@ -452,16 +457,26 @@ export async function assertKnowledgeRetrievalMatchesVisibilityArtifact(
       `knowledge visibility artifact '${artifact.uri}' byteLength mismatch: expected ${artifact.byteLength}, observed ${bytes.byteLength}`,
     )
   }
-  if (sha256Bytes(bytes) !== artifact.digest) {
+  // A shared backing store could otherwise change between hashing and decoding.
+  if (!(bytes.buffer instanceof ArrayBuffer)) bytes = new Uint8Array(bytes)
+  const contentDigest = sha256Bytes(bytes)
+  if (contentDigest !== artifact.digest) {
     throw new Error(`knowledge visibility artifact '${artifact.uri}' digest mismatch`)
   }
-  const snapshot = decodeKnowledgeVisibilitySnapshot(bytes)
+  let snapshot = decodedArtifacts.get(contentDigest)?.deref()
+  if (snapshot === undefined) {
+    snapshot = decodeKnowledgeVisibilitySnapshot(bytes)
+    rememberVerifiedArtifact(decodedArtifacts, contentDigest, new WeakRef(snapshot))
+  }
   if (snapshot.snapshotDigest !== reference.snapshotDigest) {
     throw new Error(
       `knowledge visibility artifact '${artifact.uri}' holds snapshot ${snapshot.snapshotDigest}, not ${reference.snapshotDigest}`,
     )
   }
-  assertReceiptJoinsVisibility(receipt, visibilityIndexOf(snapshot))
+  // The loader was awaited. Reject mutations of a deserialized receipt during that wait.
+  if (originalDigest !== receipt.receiptDigest)
+    throw new Error('knowledge retrieval receipt changed during load')
+  assertKnowledgeRetrievalMatchesVisibility(receipt, snapshot)
   return snapshot
 }
 
@@ -747,7 +762,7 @@ function normalizeRetrievalResults(
     }
     seenRanks.add(result.rank)
     const origin = validateOrigin(result.origin, `knowledge retrieval results[${position}].origin`)
-    validateKnowledgePage(result.page)
+    const pageDigest = knowledgePageDigest(result.page)
     const identity = visibilityIdentity(origin, result.page.path)
     if (seenPages.has(identity)) {
       throw new Error(
@@ -761,7 +776,6 @@ function normalizeRetrievalResults(
         `knowledge retrieval result '${result.page.path}' at origin '${origin}' was not visible`,
       )
     }
-    const pageDigest = knowledgePageDigest(result.page)
     if (visibleEntry.pageId !== result.page.id || visibleEntry.pageDigest !== pageDigest) {
       throw new Error(
         `knowledge retrieval result '${result.page.path}' does not match its visibility snapshot`,

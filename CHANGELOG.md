@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.15
+
+Visibility verification returns an immutable snapshot and rejects later edits to caller-owned input. Receipt replay can reuse a decoded snapshot after each reader loads and verifies the exact bytes. Durable writes reuse the open parent directory and preserve file and directory syncs.
+
 ## 23.0.14
 
 `knowledge_record` now returns `citationIdsByPath` for written pages. A worker can pass the exact local citation to a peer or read it directly, including when the page has an explicit ID or shadows a shared page.
