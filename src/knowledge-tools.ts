@@ -58,6 +58,7 @@ import {
 import {
   immutablePageDigest,
   knowledgePageDigest,
+  rememberVerifiedArtifact,
   snapshotImmutableVisibility,
 } from './knowledge-visibility'
 import { tokenizeText } from './lexical-index'
@@ -922,7 +923,6 @@ function tool<Schema extends z.ZodType>(
 type ArtifactRef = ReturnType<typeof knowledgeVisibilityArtifactRef>
 const verifiedArtifacts = new Map<string, { identity: string; ref: ArtifactRef }>()
 const persisting = new Map<string, Promise<ArtifactRef>>()
-const MAX_VERIFIED_ARTIFACTS = 1024
 
 /** Persist an exact visibility snapshot alongside retrieval receipts in a host-owned store. */
 export function persistKnowledgeVisibilitySnapshot(
@@ -980,11 +980,7 @@ async function ensureArtifact(
       throw new Error('knowledge visibility artifact changed during verification')
   }
   const ref = knowledgeVisibilityArtifactRef({ uri: pathToFileURL(absolute).href, bytes })
-  verifiedArtifacts.delete(absolute)
-  verifiedArtifacts.set(absolute, { identity: verified, ref })
-  if (verifiedArtifacts.size > MAX_VERIFIED_ARTIFACTS) {
-    verifiedArtifacts.delete(verifiedArtifacts.keys().next().value!)
-  }
+  rememberVerifiedArtifact(verifiedArtifacts, absolute, { identity: verified, ref })
   return ref
 }
 

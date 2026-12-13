@@ -71,45 +71,23 @@ function snapshotVisibility(
   if (!Array.isArray(visiblePages)) {
     throw new TypeError('knowledge visibility must be an array')
   }
-  const identities = new Set<string>()
   const entries = visiblePages.map((entry, position) => {
     if (!entry || typeof entry !== 'object') {
       throw new TypeError(`knowledge visibility[${position}] must be an originated page`)
     }
-    const origin = validateOrigin(entry.origin, `knowledge visibility[${position}].origin`)
-    validateKnowledgePage(entry.page)
-    const identity = visibilityIdentity(origin, entry.page.path)
-    if (identities.has(identity)) {
-      throw new Error(
-        `knowledge visibility repeats path '${entry.page.path}' at origin '${origin}'`,
-      )
-    }
-    identities.add(identity)
-    return Object.freeze({
+    const pageDigest = digestOf(entry.page)
+    return {
       position,
       pageId: entry.page.id,
-      origin,
+      origin: entry.origin,
       path: entry.page.path,
-      pageDigest: digestOf(entry.page),
-      sourceIds: Object.freeze([...entry.page.sourceIds]),
+      pageDigest,
+      sourceIds: entry.page.sourceIds,
       invalidated: entry.page.invalidation !== undefined,
-    })
+    }
   })
-  const material = visibilityMaterial(entries)
-  const materialBytes = canonicalCandidateBytes(material)
-  const snapshotDigest = sha256Bytes(materialBytes)
-  const snapshot: KnowledgeVisibilitySnapshot = Object.freeze({
-    ...material,
-    snapshotDigest,
-    entries: Object.freeze(entries),
-  })
-  visibilityIndexes.set(snapshot, indexVisibility(snapshot))
-  encodedSnapshots.set(snapshot, encodedFromMaterial(materialBytes, snapshotDigest))
-  return snapshot
+  return indexVisibility(entries).snapshot
 }
-
-// Canonical bytes of snapshots this module created, so encoding does not serialize them again.
-const encodedSnapshots = new WeakMap<KnowledgeVisibilitySnapshot, Uint8Array>()
 
 /**
  * RFC 8785 orders `snapshotDigest` after every material key, so the stored encoding is the
@@ -124,8 +102,8 @@ function encodedFromMaterial(materialBytes: Uint8Array, snapshotDigest: Sha256Di
 }
 
 /**
- * Verify a snapshot's schema and canonical digest. The check runs once per
- * snapshot object; later calls with the same object are free.
+ * Verify a snapshot's schema and canonical digest. Reuse the immutable value
+ * returned here. Caller-owned objects are checked anew on every call.
  */
 export function verifyKnowledgeVisibilitySnapshot(
   snapshot: KnowledgeVisibilitySnapshot,
@@ -137,15 +115,7 @@ export function verifyKnowledgeVisibilitySnapshot(
 export function encodeKnowledgeVisibilitySnapshot(
   snapshot: KnowledgeVisibilitySnapshot,
 ): Uint8Array {
-  const verified = verifyKnowledgeVisibilitySnapshot(snapshot)
-  const encoded = encodedSnapshots.get(verified)
-  if (encoded !== undefined) return encoded.slice()
-  return canonicalCandidateBytes({
-    schemaVersion: verified.schemaVersion,
-    digestAlgorithm: verified.digestAlgorithm,
-    snapshotDigest: verified.snapshotDigest,
-    entries: visibilityMaterial(verified.entries).entries,
-  })
+  return visibilityIndexOf(snapshot).encoded.slice()
 }
 
 /** Parse stored snapshot bytes and verify their schema and digest. */
@@ -164,36 +134,16 @@ export function decodeKnowledgeVisibilitySnapshot(bytes: Uint8Array): KnowledgeV
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new TypeError('knowledge visibility snapshot must be an object')
   }
-  const candidate = parsed as Record<string, unknown>
-  if (!Array.isArray(candidate.entries)) {
-    throw new TypeError('knowledge visibility snapshot entries must be an array')
-  }
-  const snapshot = Object.freeze({
-    schemaVersion: candidate.schemaVersion as KnowledgeVisibilitySnapshot['schemaVersion'],
-    digestAlgorithm: candidate.digestAlgorithm as KnowledgeVisibilitySnapshot['digestAlgorithm'],
-    snapshotDigest: digest(candidate.snapshotDigest, 'knowledge visibility snapshotDigest'),
-    entries: Object.freeze(
-      candidate.entries.map((entry: unknown, position: number) => {
-        if (!entry || typeof entry !== 'object') {
-          throw new TypeError(`knowledge visibility[${position}] must be an object`)
-        }
-        const value = entry as Record<string, unknown>
-        if (!Array.isArray(value.sourceIds)) {
-          throw new TypeError(`knowledge visibility[${position}].sourceIds must be an array`)
-        }
-        return Object.freeze({
-          position: value.position as number,
-          pageId: value.pageId as string,
-          origin: value.origin as PageOrigin,
-          path: value.path as string,
-          pageDigest: value.pageDigest as Sha256Digest,
-          sourceIds: Object.freeze([...(value.sourceIds as string[])]),
-          invalidated: value.invalidated as boolean,
-        })
-      }),
-    ),
-  })
-  return verifyKnowledgeVisibilitySnapshot(snapshot)
+  return verifyKnowledgeVisibilitySnapshot(parsed as KnowledgeVisibilitySnapshot)
+}
+
+const MAX_VERIFIED_ARTIFACTS = 1024
+
+/** Bound the path and content indexes for verified visibility artifacts. */
+export function rememberVerifiedArtifact<T>(index: Map<string, T>, key: string, value: T): void {
+  index.delete(key)
+  index.set(key, value)
+  if (index.size > MAX_VERIFIED_ARTIFACTS) index.delete(index.keys().next().value!)
 }
 
 /** Locator for snapshot bytes stored at `uri`. */
@@ -216,12 +166,11 @@ export function knowledgeVisibilityArtifactRef(input: {
 
 export interface VisibilityIndex {
   readonly snapshot: KnowledgeVisibilitySnapshot
+  readonly encoded: Uint8Array
   readonly byIdentity: ReadonlyMap<string, KnowledgeVisibilitySnapshotEntry>
 }
 
-// One verification and one join index per snapshot object, so N retrievals
-// over one view cost O(results) each after the first. A snapshot is a value:
-// a caller that needs a different view creates a new snapshot.
+// Only this module's detached, deeply frozen values are safe to index by identity.
 const visibilityIndexes = new WeakMap<KnowledgeVisibilitySnapshot, VisibilityIndex>()
 
 export function visibilityIndexOf(snapshot: KnowledgeVisibilitySnapshot): VisibilityIndex {
@@ -239,16 +188,23 @@ export function visibilityIndexOf(snapshot: KnowledgeVisibilitySnapshot): Visibi
   if (!Array.isArray(snapshot.entries)) {
     throw new TypeError('knowledge visibility snapshot entries must be an array')
   }
-  const expected = canonicalCandidateDigest(visibilityMaterial(snapshot.entries))
-  if (expected !== digest(snapshot.snapshotDigest, 'knowledge visibility snapshotDigest')) {
-    throw new Error('knowledge visibility snapshot digest mismatch')
-  }
-  const index = indexVisibility(snapshot)
-  visibilityIndexes.set(snapshot, index)
-  return index
+  return indexVisibility(
+    snapshot.entries,
+    digest(snapshot.snapshotDigest, 'knowledge visibility snapshotDigest'),
+  )
 }
 
-function indexVisibility(snapshot: KnowledgeVisibilitySnapshot): VisibilityIndex {
+function indexVisibility(
+  entries: readonly KnowledgeVisibilitySnapshotEntry[],
+  expected?: Sha256Digest,
+): VisibilityIndex {
+  const material = visibilityMaterial(entries)
+  const bytes = canonicalCandidateBytes(material)
+  const snapshotDigest = sha256Bytes(bytes)
+  if (expected !== undefined && expected !== snapshotDigest) {
+    throw new Error('knowledge visibility snapshot digest mismatch')
+  }
+  const snapshot = Object.freeze({ ...material, snapshotDigest })
   const byIdentity = new Map<string, KnowledgeVisibilitySnapshotEntry>()
   for (const entry of snapshot.entries) {
     const identity = visibilityIdentity(entry.origin, entry.path)
@@ -259,7 +215,9 @@ function indexVisibility(snapshot: KnowledgeVisibilitySnapshot): VisibilityIndex
     }
     byIdentity.set(identity, entry)
   }
-  return { snapshot, byIdentity }
+  const index = { snapshot, byIdentity, encoded: encodedFromMaterial(bytes, snapshotDigest) }
+  visibilityIndexes.set(snapshot, index)
+  return index
 }
 
 export function visibilityIdentity(origin: PageOrigin, path: string): string {
@@ -279,30 +237,38 @@ function visibilityMaterial(entries: readonly KnowledgeVisibilitySnapshotEntry[]
   return {
     schemaVersion: KNOWLEDGE_USE_RECEIPT_SCHEMA_VERSION,
     digestAlgorithm: KNOWLEDGE_RECEIPT_DIGEST_ALGORITHM,
-    entries: entries.map((entry, position) => {
-      if (!entry || typeof entry !== 'object') {
-        throw new TypeError(`knowledge visibility[${position}] must be an object`)
-      }
-      if (entry.position !== position) {
-        throw new Error(
-          `knowledge visibility position mismatch: expected ${position}, observed ${entry.position}`,
-        )
-      }
-      if (!Array.isArray(entry.sourceIds)) {
-        throw new TypeError(`knowledge visibility[${position}].sourceIds must be an array`)
-      }
-      return {
-        position,
-        pageId: nonEmpty(entry.pageId, `knowledge visibility[${position}].pageId`),
-        origin: validateOrigin(entry.origin, `knowledge visibility[${position}].origin`),
-        path: nonEmpty(entry.path, `knowledge visibility[${position}].path`),
-        pageDigest: digest(entry.pageDigest, `knowledge visibility[${position}].pageDigest`),
-        sourceIds: entry.sourceIds.map((sourceId, sourceIndex) =>
-          nonEmpty(sourceId, `knowledge visibility[${position}].sourceIds[${sourceIndex}]`),
-        ),
-        invalidated: Boolean(entry.invalidated),
-      }
-    }),
+    entries: Object.freeze(
+      Array.from(entries, (entry, position) => {
+        if (!entry || typeof entry !== 'object') {
+          throw new TypeError(`knowledge visibility[${position}] must be an object`)
+        }
+        if (entry.position !== position) {
+          throw new Error(
+            `knowledge visibility position mismatch: expected ${position}, observed ${entry.position}`,
+          )
+        }
+        if (!Array.isArray(entry.sourceIds)) {
+          throw new TypeError(`knowledge visibility[${position}].sourceIds must be an array`)
+        }
+        const { invalidated } = entry
+        if (typeof invalidated !== 'boolean') {
+          throw new TypeError(`knowledge visibility[${position}].invalidated must be a boolean`)
+        }
+        return Object.freeze({
+          position,
+          pageId: nonEmpty(entry.pageId, `knowledge visibility[${position}].pageId`),
+          origin: validateOrigin(entry.origin, `knowledge visibility[${position}].origin`),
+          path: nonEmpty(entry.path, `knowledge visibility[${position}].path`),
+          pageDigest: digest(entry.pageDigest, `knowledge visibility[${position}].pageDigest`),
+          sourceIds: Object.freeze(
+            Array.from(entry.sourceIds, (sourceId, sourceIndex) =>
+              nonEmpty(sourceId, `knowledge visibility[${position}].sourceIds[${sourceIndex}]`),
+            ),
+          ),
+          invalidated,
+        })
+      }),
+    ),
   } as const
 }
 
@@ -342,7 +308,7 @@ export function normalizeVisibilityArtifact(
   })
 }
 
-export function validateKnowledgePage(page: KnowledgePage): void {
+function validateKnowledgePage(page: KnowledgePage): void {
   if (!page || typeof page !== 'object') throw new TypeError('knowledge page must be an object')
   nonEmpty(page.id, 'knowledge page id')
   nonEmpty(page.path, 'knowledge page path')

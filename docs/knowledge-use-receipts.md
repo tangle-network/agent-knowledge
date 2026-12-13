@@ -41,7 +41,7 @@ console.log(visibility.snapshotDigest)
 
 A repeated path at the same origin is refused. The same stable page id may remain visible at different origins; ambiguity-safe citation resolution is handled separately.
 
-Create the snapshot once per knowledge view and reuse it for every retrieval over that view. Snapshot creation hashes every visible page; each retrieval receipt over a reused snapshot then costs only its own results. `verifyKnowledgeVisibilitySnapshot()` proves a snapshot's schema and canonical digest, and runs once per snapshot object.
+Create the snapshot once per knowledge view and reuse it for every retrieval over that view. Snapshot creation hashes every visible page; each retrieval receipt over a reused snapshot then costs only its own results. `verifyKnowledgeVisibilitySnapshot()` checks the schema and canonical digest. Keep its immutable return value to reuse the verified index. The verifier checks a caller-owned JSON object afresh on every call, even if it saw that object earlier.
 
 ## Durable snapshot storage
 
@@ -124,6 +124,8 @@ Three checks make three different claims. The names say which:
 - `verifyKnowledgeRetrievalReceipt(receipt)` recomputes the receipt digest and checks rank continuity, finite scores, and a well-formed visibility reference. It proves the receipt is internally consistent and unmutated. It does **not** prove that the results occur in the referenced snapshot, because the receipt does not carry the snapshot.
 - `assertKnowledgeRetrievalMatchesVisibility(receipt, snapshot | visiblePages)` recomputes the snapshot digest and page count and proves every returned result occurs in that exact snapshot with the same page id and bytes.
 - `assertKnowledgeRetrievalMatchesVisibilityArtifact(receipt, loadArtifact)` loads the referenced artifact, proves the stored bytes match the reference (digest and byte length), decodes and verifies the snapshot, and then proves the same join. A snapshot that cannot be obtained — no artifact reference, nothing stored at the uri, or a failing loader — raises `KnowledgeVisibilityUnavailableError` with the reason; it is never treated as an empty snapshot.
+
+Each artifact check calls the supplied loader and verifies the byte length and SHA-256 in the caller’s scope. Checks over identical bytes can reuse a decoded, immutable snapshot. An unavailable artifact fails verification even if another run loaded the same bytes.
 
 Schema version `1.0.0` receipts embedded the snapshot and are refused by every verifier.
 
