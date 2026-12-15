@@ -130,11 +130,10 @@ export async function prepareKnowledgeFileTransaction(input: {
   now?: () => Date
 }): Promise<KnowledgeFileTransaction | null> {
   if (input.mutations.length === 0) throw new Error('knowledge file transaction has no mutations')
-  const pagesDirectory =
-    input.pagesDirectory === undefined ? undefined : normalizePagesDirectory(input.pagesDirectory)
   // The record keeps the caller's choice, absent when they took the default, so the
   // stored transaction shape is unchanged. Validation always needs a real directory.
   const boundPagesDirectory = normalizePagesDirectory(input.pagesDirectory)
+  const pagesDirectory = input.pagesDirectory === undefined ? undefined : boundPagesDirectory
   return withTransactionRoot(input.root, input.transactionRoot, true, async (transactionRoot) => {
     const activeTransactions = await activeTransactionDirectoryNames(transactionRoot)
     if (activeTransactions.length > 0) {
@@ -265,14 +264,6 @@ export async function commitKnowledgeFileMutations(input: {
   assertOwned?: () => void
   now?: () => Date
 }): Promise<boolean> {
-  if (
-    await loadKnowledgeFileTransaction({
-      root: input.root,
-      transactionRoot: input.transactionRoot,
-    })
-  ) {
-    throw new Error('recover the pending knowledge transaction before planning another write')
-  }
   const transaction = await prepareKnowledgeFileTransaction({
     root: input.root,
     transactionRoot: input.transactionRoot,
