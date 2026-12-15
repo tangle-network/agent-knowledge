@@ -17,6 +17,7 @@ export {
   isKernelAnchoredPath,
   isMissingFile,
   listRegularFilesWithinRoot,
+  mapRegularFilesWithinRoot,
   type RegularFileSnapshot,
   readRegularFileNoFollow,
   readRegularFileWithinRoot,

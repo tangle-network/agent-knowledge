@@ -18,7 +18,7 @@ import {
   parseKnowledgeCitationReference,
   resolveKnowledgeCitation,
 } from './citation-resolution'
-import { isMissingFile, readRegularFileWithinRoot } from './durable-fs'
+import { isMissingFile, mapRegularFilesWithinRoot, readRegularFileWithinRoot } from './durable-fs'
 import { commitKnowledgeFileMutations, type KnowledgeFileMutation } from './file-transaction'
 import { buildKnowledgeGraph } from './graph'
 import { sha256 } from './ids'
@@ -392,28 +392,31 @@ async function freezeSources(
 ): Promise<FrozenSource[]> {
   return withKnowledgeRead(root, async () => {
     const registry = await loadSourceRegistry(root)
-    const frozen: FrozenSource[] = []
-    for (const record of registry.sources) {
-      if (!sourceIds.has(record.id)) continue
-      if (!record.uri.startsWith('raw/'))
-        throw new KnowledgePromotionError(
-          'source-conflict',
-          `promotion source "${record.id}" has no captured raw file`,
-        )
-      const bytes = (await readRegularFileWithinRoot(root, record.uri)).bytes
-      // Path imports hash their original bytes as base64; text imports hash UTF-8.
-      if (
-        createHash('sha256').update(bytes).digest('hex') !== record.contentHash &&
-        sha256(bytes.toString('base64')) !== record.contentHash
-      ) {
-        throw new KnowledgePromotionError(
-          'source-conflict',
-          `promotion source "${record.id}" does not match its registered content hash`,
-        )
-      }
-      frozen.push({ record, bytes: Buffer.from(bytes) })
-    }
-    return frozen
+    return mapRegularFilesWithinRoot(
+      root,
+      registry.sources.filter((record) => sourceIds.has(record.id)),
+      (record) => {
+        if (!record.uri.startsWith('raw/'))
+          throw new KnowledgePromotionError(
+            'source-conflict',
+            `promotion source "${record.id}" has no captured raw file`,
+          )
+        return record.uri
+      },
+      (record, { bytes }) => {
+        // Path imports hash their original bytes as base64; text imports hash UTF-8.
+        if (
+          createHash('sha256').update(bytes).digest('hex') !== record.contentHash &&
+          sha256(bytes.toString('base64')) !== record.contentHash
+        ) {
+          throw new KnowledgePromotionError(
+            'source-conflict',
+            `promotion source "${record.id}" does not match its registered content hash`,
+          )
+        }
+        return { record, bytes }
+      },
+    )
   })
 }
 

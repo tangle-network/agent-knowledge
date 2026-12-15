@@ -195,14 +195,12 @@ async function commitSourceBatch(
     root,
     async (lock) => {
       const existing = await loadSourceRegistry(root)
-      const records = uniqueSources(prepared.map((item) => item.record))
+      const records = new Map(prepared.map(({ record }) => [record.id, record]))
       const next = sourceRegistrySchema.parse({
         generatedAt: (options.now ?? (() => new Date()))().toISOString(),
         sources: [
-          ...records,
-          ...existing.sources.filter(
-            (source) => !records.some((record) => record.id === source.id),
-          ),
+          ...records.values(),
+          ...existing.sources.filter((source) => !records.has(source.id)),
         ],
       }) as SourceRegistry
       await commitKnowledgeFileMutations({
@@ -218,7 +216,7 @@ async function commitSourceBatch(
         ],
         assertOwned: lock.assertOwned,
       })
-      return records
+      return [...records.values()]
     },
     { resumeTransaction: { purpose } },
   )
@@ -226,12 +224,6 @@ async function commitSourceBatch(
 
 export function sourceRegistryPath(root: string): string {
   return join(layoutFor(root).cacheDir, 'sources.json')
-}
-
-function uniqueSources(records: readonly SourceRecord[]): SourceRecord[] {
-  const byId = new Map<string, SourceRecord>()
-  for (const record of records) byId.set(record.id, record)
-  return [...byId.values()]
 }
 
 function uniqueMutations(mutations: readonly KnowledgeFileMutation[]): KnowledgeFileMutation[] {

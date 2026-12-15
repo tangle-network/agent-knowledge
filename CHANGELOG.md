@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.16
+
+Selected files can share their open parent directory through `mapRegularFilesWithinRoot`. Event reads and promotion use it to verify the same bytes in bounded batches. Source imports now check each prior ID once while preserving registry order.
+
 ## 23.0.15
 
 Visibility verification returns an immutable snapshot and rejects later edits to caller-owned input. Receipt replay can reuse a decoded snapshot after each reader loads and verifies the exact bytes. Durable writes reuse the open parent directory and preserve file and directory syncs.
