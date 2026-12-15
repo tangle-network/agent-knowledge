@@ -619,6 +619,57 @@ describe('tool view invalidation', () => {
     expect(await readFile(stored, 'utf8')).toBe(`${content}A literal example.\n`)
   })
 
+  it('shares a single-page revision between writers and rejects a stale peer', async () => {
+    const path = 'knowledge/review/log.md'
+    const sharedPage = { path, content: '# Results\nFirst measurement.' }
+    const first = await call('knowledge_record', { proposal: sharedPage })
+    const peer = createKnowledgeTools({
+      stores: createRunScopedStores({ root, sharedRoot: shared }),
+      runId: 'run-a',
+      actorId: 'reviewer',
+      retrieverVersion: 'test',
+      intake: {},
+    }).find((entry) => entry.name === 'knowledge_record')!
+    const expectedPageDigest = first.pageDigest
+    const proposal = { path, content: '# Results\nReproduced independently.' }
+    const quoted = { [JSON.stringify(path)]: expectedPageDigest }
+    await expect(peer.handler({ proposal, expectedPageDigests: quoted }, {})).rejects.toThrow(
+      'pass expectedPageDigest',
+    )
+    const edit = { proposal, expectedPageDigest }
+    const updated = (await peer.handler(edit, {})) as { pageDigest: string }
+    const stored = join(stores.storePath('run-a'), path)
+    const history = join(stores.storePath('run-a'), '.agent-knowledge/history')
+    const committed = (await readdir(history)).sort()
+    expect(committed).toHaveLength(2)
+    expect(updated.pageDigest).not.toBe(first.pageDigest)
+    expect(await peer.handler(edit, {})).toMatchObject({ pageDigest: updated.pageDigest })
+    await expect(
+      call('knowledge_record', { proposal: sharedPage, expectedPageDigest }),
+    ).rejects.toThrow('knowledge page changed')
+    await expect(
+      call('knowledge_record', { ...edit, expectedPageDigests: first.pageDigests }),
+    ).rejects.toThrow('either')
+    const block = `---FILE: ${path}---\nFinal measurement.\n---END FILE---\n`
+    const remove = `---DELETE: ${path}---\n`
+    const extra = '---FILE: knowledge/new.md---\nNew page.\n---END FILE---\n'
+    for (const batch of [block + extra, remove, extra + remove]) {
+      await expect(
+        call('knowledge_record', { proposal: batch, expectedPageDigest: updated.pageDigest }),
+      ).rejects.toThrow('batches or deletions')
+    }
+    expect((await readdir(history)).sort()).toEqual(committed)
+    expect(await readFile(stored, 'utf8')).toBe(`${proposal.content}\n`)
+    const other = join(stores.storePath('run-a'), 'knowledge/new.md')
+    await expect(readFile(other)).rejects.toMatchObject({ code: 'ENOENT' })
+    const last = await call('knowledge_record', {
+      proposal: block,
+      expectedPageDigest: updated.pageDigest,
+    })
+    expect(await readFile(stored, 'utf8')).toBe('Final measurement.\n')
+    expect(last.pageDigests).toEqual({ [path]: last.pageDigest })
+  })
+
   it('persists a new snapshot after a write without the store lock or the epoch', async () => {
     const path = stores.storePath('run-a')
     await writePage(path, 'budget', 'Retry budget is three attempts.')

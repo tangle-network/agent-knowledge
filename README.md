@@ -207,7 +207,9 @@ Each write returns `pageDigests` keyed by written path and `pageDigest` when it 
 For each Markdown page, pass `citationIdsByPath[path]` as `knowledge_read`'s `pageId` or send it to another agent in this run.
 This local citation uses the page's actual ID, including any explicit front matter ID. It resolves the current page. Compare the digest when you need the exact revision.
 Attachments and deletions have no new page citation. Only a retrieval can produce a retrieval receipt.
-Pass the digest from your last write or `knowledge_read` in `expectedPageDigests[path]` when editing or deleting an existing page.
+For a single edit, pass `{ proposal: { path, content }, expectedPageDigest: pageDigest }` using the digest from your last write or `knowledge_read`.
+The tool binds the digest to the sole proposed page. For a batch or deletion, use `expectedPageDigests[path]` for each existing page instead.
+The map still works for one page. Supplying both forms rejects the entire write.
 The write checks each digest under the store lock.
 A stale edit refuses the whole proposal and names the current digest.
 A `---DELETE: <page-path>---` line removes a page and requires its pageDigest in expectedPageDigests.
