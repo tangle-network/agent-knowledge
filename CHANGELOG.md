@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.16
+
+An agent joining a busy run can discover earlier matching pages even when no one has polled the feed since they were written. The feed uses the latest committed page references for history search and checks the exact visible revisions on retrieval.
+
 ## 23.0.15
 
 Visibility verification returns an immutable snapshot and rejects later edits to caller-owned input. Receipt replay can reuse a decoded snapshot after each reader loads and verifies the exact bytes. Durable writes reuse the open parent directory and preserve file and directory syncs.
