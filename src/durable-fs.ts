@@ -11,6 +11,7 @@ import {
   rm,
 } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { mapFileIo } from './bounded-file-io'
 
 const OPEN_DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY
 const DIRECTORY_FLAGS = OPEN_DIRECTORY | constants.O_NOFOLLOW
@@ -131,15 +132,20 @@ export async function withSafeDescendant<T>(
   })
 }
 
+function fileLocation(relativePath: string) {
+  const parts = normalizeRelativePath(relativePath).split('/')
+  const filename = parts.pop()!
+  return { parent: parts.join('/'), filename }
+}
+
 async function withFileParent<T>(
   root: string,
   relativePath: string,
   create: boolean,
   use: (target: string, handle: FileHandle) => Promise<T> | T,
 ): Promise<T> {
-  const parts = normalizeRelativePath(relativePath).split('/')
-  const filename = parts.pop()!
-  const { handle, path } = await openSafeDirectoryTree(root, parts.join('/'), create)
+  const { parent, filename } = fileLocation(relativePath)
+  const { handle, path } = await openSafeDirectoryTree(root, parent, create)
   try {
     return await use(resolve(anchoredDirectoryPath(handle, path), filename), handle)
   } finally {
@@ -184,6 +190,34 @@ export async function readRegularFileWithinRoot(
   relativePath: string,
 ): Promise<RegularFileSnapshot> {
   return withFileParent(root, relativePath, false, readRegularFileNoFollow)
+}
+
+/**
+ * Project selected files in input order without walking unrelated entries. Adjacent
+ * siblings share their open parent. Projections may overlap within a bounded batch.
+ * A failed batch settles before its directory closes. No file contents are cached.
+ */
+export async function mapRegularFilesWithinRoot<T, R>(
+  root: string,
+  items: readonly T[],
+  pathOf: (item: T) => string,
+  project: (item: T, file: RegularFileSnapshot) => R | Promise<R>,
+): Promise<R[]> {
+  const targets = items.map((item) => ({ item, ...fileLocation(pathOf(item)) }))
+  const results: R[] = []
+  for (let start = 0; start < targets.length; ) {
+    const { parent } = targets[start]!
+    let end = start + 1
+    while (targets[end]?.parent === parent) end++
+    const values = await withSafeDirectory(root, parent, false, (directory) =>
+      mapFileIo(targets.slice(start, end), async ({ item, filename }) =>
+        project(item, await readRegularFileNoFollow(resolve(directory, filename))),
+      ),
+    )
+    for (const value of values) results.push(value)
+    start = end
+  }
+  return results
 }
 
 export async function listRegularFilesWithinRoot(

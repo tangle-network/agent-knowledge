@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.17
+
+Selected files can share their open parent directory through `mapRegularFilesWithinRoot`. Event reads and promotion use it to verify the same bytes in bounded batches. Source imports now check each prior ID once while preserving registry order.
+
 ## 23.0.16
 
 An agent joining a busy run can discover earlier matching pages even when no one has polled the feed since they were written. The feed uses the latest committed page references for history search and checks the exact visible revisions on retrieval.
