@@ -24,7 +24,9 @@ The [feed contract](../README.md#give-an-agent-the-tools) covers registration, p
 Pass `proposal: { path, content }` to record a single page with literal Markdown. A text proposal uses complete `---FILE: <page-path>---` / `---END FILE---` blocks, with delimiters on separate lines.
 The tool rejects malformed, unsafe, or empty proposals before writing any pages.
 Each write returns `pageDigests` keyed by written path and `pageDigest` when it writes one page.
-Pass the digest from your last write or `knowledge_read` in `expectedPageDigests[path]` when editing or deleting an existing page.
+For a single edit, pass `{ proposal: { path, content }, expectedPageDigest: pageDigest }` using the digest from your last write or `knowledge_read`.
+The tool binds the digest to the sole proposed page. For a batch or deletion, use `expectedPageDigests[path]` for each existing page instead.
+The map still works for one page. Supplying both forms rejects the entire write.
 The write checks each digest under the store lock.
 A stale edit refuses the whole proposal and names the current digest.
 A `---DELETE: <page-path>---` line removes a page and requires its pageDigest in expectedPageDigests.

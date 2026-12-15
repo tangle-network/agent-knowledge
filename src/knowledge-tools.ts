@@ -404,6 +404,9 @@ async function persistFeedCursor(root: string, state: FeedCursor) {
 
 const readInput = z.object({ pageId: z.string().min(1) })
 const recordInput = z.object({
+  expectedPageDigest: sha256DigestSchema
+    .optional()
+    .describe('For a single page edit, pass the pageDigest from the last write or knowledge_read.'),
   expectedPageDigests: z
     .record(z.string().min(1), sha256DigestSchema.nullable())
     .optional()
@@ -673,7 +676,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
 
     tool(
       'knowledge_record',
-      `Write pages into this run's store. Pass citationIdsByPath[path] as knowledge_read pageId or send it to a peer in this run. For one page, pass proposal { path, content } to keep literal Markdown. For a batch, use complete blocks exactly like:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nUse paths under ${pagesDirectory}/. Both delimiters must be on their own lines. To delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. A write returns pageDigests keyed by path and pageDigest for a single written page. To update or delete a page, pass its last write digest or its knowledge_read digest in expectedPageDigests[path]. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
+      `Write pages into this run's store under ${pagesDirectory}/. For one page, pass proposal { path, content } to keep literal Markdown. To edit it, also pass expectedPageDigest with the pageDigest from the last write or knowledge_read. Pass citationIdsByPath[path] as knowledge_read pageId or send it to a peer in this run. For a batch, use complete blocks with delimiters on their own lines:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nTo delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. For batches or deletions, use expectedPageDigests[path] instead, keyed like the returned pageDigests. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
       recordInput,
       async (input) => {
         const parsed = parseKnowledgeProposal(input.proposal, [`${pagesDirectory}/`])
@@ -685,6 +688,23 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           throw new Error(
             `knowledge_record rejected the proposal without changing any pages. Use ---FILE: ${pagesDirectory}/example.md--- followed by content and ---END FILE---, each delimiter on its own line, or ---DELETE: ${pagesDirectory}/example.md--- with its pageDigest in expectedPageDigests. ${parsed.warnings.join(' ')}`,
           )
+        }
+        let expectedPageDigests = input.expectedPageDigests ?? {}
+        if (input.expectedPageDigest !== undefined) {
+          if (input.expectedPageDigests !== undefined) {
+            throw new Error('Pass either expectedPageDigest or expectedPageDigests.')
+          }
+          if (parsed.blocks.length !== 1 || parsed.deletes.length > 0) {
+            throw new Error('Use expectedPageDigests for batches or deletions.')
+          }
+          expectedPageDigests = { [parsed.blocks[0]!.path]: input.expectedPageDigest }
+        } else if (parsed.blocks.length === 1 && parsed.deletes.length === 0) {
+          const path = parsed.blocks[0]!.path
+          if (Object.keys(expectedPageDigests).some((key) => key !== path)) {
+            throw new Error(
+              `Expected digest has no proposed page. To edit ${path}, pass expectedPageDigest with its pageDigest instead of a path map.`,
+            )
+          }
         }
         const intake = options.intake
         const inheritedPages = intake === undefined ? [] : await inheritedOf(stores, runId)
@@ -719,7 +739,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
               ...pages,
               actorId: options.actorId,
               runId,
-              expectedPageDigests: input.expectedPageDigests ?? {},
+              expectedPageDigests,
               retainHistory: options.retainHistory ?? true,
               ...(intake === undefined ? {} : { intake: { ...intake, inheritedPages } }),
             }),
