@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.18
+
+An agent editing one page can pass the `pageDigest` from its last read or write as `expectedPageDigest`. Batches and deletions still take `expectedPageDigests` keyed by path. A write checks for an unfinished transaction when preparing the journal, without opening the directory twice before preparation.
+
 ## 23.0.17
 
 Selected files can share their open parent directory through `mapRegularFilesWithinRoot`. Event reads and promotion use it to verify the same bytes in bounded batches. Source imports now check each prior ID once while preserving registry order.
