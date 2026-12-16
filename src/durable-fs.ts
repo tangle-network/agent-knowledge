@@ -327,6 +327,16 @@ async function openSafeDirectoryTree(
   create: boolean,
 ): Promise<{ handle: FileHandle; path: string }> {
   const normalized = relativePath === '' ? '' : normalizeRelativePath(relativePath)
+  // An existing direct child of a live Linux directory descriptor needs only
+  // the child's no-follow open. Creation below still holds and syncs its parent.
+  if (normalized && !normalized.includes('/') && isOpenDirectory(root)) {
+    const path = resolve(root, normalized)
+    try {
+      return { handle: await openDirectory(path), path }
+    } catch (error) {
+      if (!create || !isMissingFile(error)) throw error
+    }
+  }
   let currentPath = root
   if (!isKernelAnchoredPath(root)) {
     currentPath = await realpath(root).catch(async (error: unknown) => {
