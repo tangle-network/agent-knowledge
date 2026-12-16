@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.19
+
+On Linux, journal writes reuse a directory handle that Knowledge already holds while opening an existing child directory. This reduces repeated filesystem operations. Creation and recovery retain the same syncs and on-disk format.
+
 ## 23.0.18
 
 An agent editing one page can pass the `pageDigest` from its last read or write as `expectedPageDigest`. Batches and deletions still take `expectedPageDigests` keyed by path. A write checks for an unfinished transaction when preparing the journal, without opening the directory twice before preparation.
