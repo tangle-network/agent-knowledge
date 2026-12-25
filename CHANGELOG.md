@@ -1,5 +1,9 @@
 # Changelog
 
+## 23.0.20
+
+Knowledge supports agent-eval 4 alongside agent-eval 1, 2 and 3. Nothing this package uses changed in agent-eval 4.0.0.
+
 ## 23.0.19
 
 On Linux, journal writes reuse a directory handle that Knowledge already holds while opening an existing child directory. This reduces repeated filesystem operations. Creation and recovery retain the same syncs and on-disk format.
