@@ -694,14 +694,14 @@ describe('tool view invalidation', () => {
     for (const proposal of [
       { path: 'knowledge/page.md', base64: first!.toString('base64') },
       { path: 'knowledge/other.png', base64: 'not base64!' },
+      { path: 'knowledge/other.png.b64', base64: first!.toString('base64') },
       { path: '../other.png', base64: first!.toString('base64') },
       { path: 'knowledge/other.png', base64: '', content: '' },
     ]) {
       await expect(call('knowledge_record', { proposal })).rejects.toThrow()
     }
-    expect(
-      (await readdir(join(stores.storePath('run-a'), 'knowledge'))).includes('other.png'),
-    ).toBe(false)
+    const names = await readdir(join(stores.storePath('run-a'), 'knowledge'))
+    expect(names.some((name) => name.startsWith('other.png'))).toBe(false)
     const pages = await loadKnowledgePages(stores.storePath('run-a'))
     expect(pages.some((page) => page.path === path)).toBe(false)
   })

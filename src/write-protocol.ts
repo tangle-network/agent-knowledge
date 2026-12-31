@@ -54,13 +54,19 @@ export function parseKnowledgeProposal(
   if (typeof proposal === 'string') return parseKnowledgeProposalText(proposal, allowedPrefixes)
   const { path } = proposal
   const refuse = (warning: string) => ({ blocks: [], deletes: [], warnings: [warning] })
-  if (!isSafeKnowledgePath(path, allowedPrefixes)) return refuse(`Unsafe page path "${path}".`)
+  if (!isSafeKnowledgePath(path, allowedPrefixes)) {
+    return refuse(`Unsafe page path "${path}". Start it with ${allowedPrefixes.join(' or ')}.`)
+  }
   if ('content' in proposal) {
     return { blocks: [{ path, content: proposal.content }], deletes: [], warnings: [] }
   }
   // A page is read, searched and cited as text, so its bytes would bypass every check on text.
   if (path.toLowerCase().endsWith('.md')) {
     return refuse(`"${path}" is a Markdown page. Pass its text as content.`)
+  }
+  // Every reader decodes a .b64 file, so decoded bytes under that name would come out broken.
+  if (path.toLowerCase().endsWith('.b64')) {
+    return refuse(`base64 is stored decoded. Name the file itself: "${path.slice(0, -4)}".`)
   }
   const content = Buffer.from(proposal.base64, 'base64')
   // Node skips what is not base64, which would store other bytes than the caller sent.

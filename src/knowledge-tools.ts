@@ -685,7 +685,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
 
     tool(
       'knowledge_record',
-      `Write pages into this run's store under ${pagesDirectory}/. For one page, pass proposal { path, content } to keep literal Markdown. For a picture or another binary file, pass proposal { path, base64 } with its own file name, such as chart.png; the store keeps the decoded bytes. To edit it, also pass expectedPageDigest with the pageDigest from the last write or knowledge_read. Pass citationIdsByPath[path] as knowledge_read pageId or send it to a peer in this run. For a batch, use complete blocks with delimiters on their own lines:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nTo delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. For batches or deletions, use expectedPageDigests[path] instead, keyed like the returned pageDigests. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
+      `Write pages into this run's store under ${pagesDirectory}/. For one page, pass proposal { path, content } to keep literal Markdown. For a picture or another binary file, pass proposal { path, base64 } with its own file name, such as ${pagesDirectory}/chart.png; the store keeps the decoded bytes. To edit it, also pass expectedPageDigest with the pageDigest from the last write or knowledge_read. Pass citationIdsByPath[path] as knowledge_read pageId or send it to a peer in this run. For a batch, use complete blocks with delimiters on their own lines:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nTo delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. For batches or deletions, use expectedPageDigests[path] instead, keyed like the returned pageDigests. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
       recordInput,
       async (input) => {
         const parsed = parseKnowledgeProposal(input.proposal, [`${pagesDirectory}/`])
@@ -694,8 +694,12 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           (parsed.blocks.length === 0 && parsed.deletes.length === 0) ||
           parsed.warnings.length > 0
         ) {
+          const reasons = parsed.warnings.join(' ')
+          if (typeof input.proposal !== 'string') {
+            throw new Error(`knowledge_record rejected the proposal without writing it. ${reasons}`)
+          }
           throw new Error(
-            `knowledge_record rejected the proposal without changing any pages. Use ---FILE: ${pagesDirectory}/example.md--- followed by content and ---END FILE---, each delimiter on its own line, or ---DELETE: ${pagesDirectory}/example.md--- with its pageDigest in expectedPageDigests. ${parsed.warnings.join(' ')}`,
+            `knowledge_record rejected the proposal without changing any pages. Use ---FILE: ${pagesDirectory}/example.md--- followed by content and ---END FILE---, each delimiter on its own line, or ---DELETE: ${pagesDirectory}/example.md--- with its pageDigest in expectedPageDigests. ${reasons}`,
           )
         }
         let expectedPageDigests = input.expectedPageDigests ?? {}
