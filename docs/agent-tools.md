@@ -1,9 +1,5 @@
 # Give an agent the tools
 
-> Extracted from the README — see the [README](../README.md) for the package overview.
-
-## Give an agent the tools
-
 `createKnowledgeTools` returns provider-neutral `ToolDefinition[]` for search, feed, read, record, and resolve. Knowledge owns what each tool does; a runtime only transports the definitions and the calls.
 
 ```ts
@@ -18,12 +14,15 @@ const tools = createKnowledgeTools({
 ```
 
 `knowledge_search` builds a brief and mints a retrieval receipt on every call, so retrieval is recorded by the infrastructure rather than claimed by the run.
-The [feed contract](../README.md#give-an-agent-the-tools) covers registration, pending revisions, restart and receipts.
+`knowledge_feed` serves discoveries in the actor's authorized run. With a routed policy, committed writes select recipients from their current assignments, evidence dependencies and explicit mentions. A late recipient can also retrieve older scoped pages through the existing Knowledge search index. A host can authorize an informational team-wide alert by checking the bound writer with `allowGlobalAlert` when a page requests `globalAlert: true`. An author field in the page grants no authority. With a classifier, a bounded rotation samples recipients outside the lexical shortlist, so disjoint assignments have a chance to be considered. Hosts supply a run-local ledger for restartable classifier decisions, pending revisions, offers and acknowledgements. Returning an actor's `nextCursor` acknowledges that exact offered batch. Without a routed policy the query and cursor select unseen results through ordinary search. Retain the ledger or pull cursors with the run, along with the retrieval receipts that identify what each actor was offered.
 `knowledge_read` reports an id visible at two origins as `ambiguous` with both candidates, and never chooses one.
 `knowledge_record` writes into this run's store through the intake gate.
 Pass `proposal: { path, content }` to record a single page with literal Markdown. A text proposal uses complete `---FILE: <page-path>---` / `---END FILE---` blocks, with delimiters on separate lines.
 The tool rejects malformed, unsafe, or empty proposals before writing any pages.
 Each write returns `pageDigests` keyed by written path and `pageDigest` when it writes one page.
+For each Markdown page, pass `citationIdsByPath[path]` as `knowledge_read`'s `pageId` or send it to another agent in this run.
+This local citation uses the page's actual ID, including any explicit front matter ID. It resolves the current page. Compare the digest when you need the exact revision.
+Attachments and deletions have no new page citation. Only a retrieval can produce a retrieval receipt.
 For a single edit, pass `{ proposal: { path, content }, expectedPageDigest: pageDigest }` using the digest from your last write or `knowledge_read`.
 The tool binds the digest to the sole proposed page. For a batch or deletion, use `expectedPageDigests[path]` for each existing page instead.
 The map still works for one page. Supplying both forms rejects the entire write.

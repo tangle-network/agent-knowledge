@@ -1,10 +1,6 @@
 # Use the CLI
 
-> Extracted from the README — see the [README](../README.md) for the package overview.
-
-## Use the CLI
-
-The CLI exposes the same file-backed workflow.
+The CLI exposes the same file-backed workflow as the TypeScript API.
 
 ```bash
 pnpm exec agent-knowledge init --root ./support-kb
