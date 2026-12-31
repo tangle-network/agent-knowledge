@@ -21,6 +21,7 @@ import { pathToFileURL } from 'node:url'
 import { toUSVString } from 'node:util'
 import {
   canonicalCandidateDigest,
+  type Sha256Digest,
   sha256DigestSchema,
   type ToolDefinition,
 } from '@tangle-network/agent-interface'
@@ -720,34 +721,26 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         const holder = `knowledge_record by ${options.actorId ?? 'an unnamed actor'} of ${paths.slice(0, 3).join(', ')}${paths.length > 3 ? ` and ${paths.length - 3} more` : ''}`
         // Derive identities before the transaction from the bytes it will commit. A
         // read after commit could identify a later writer's version of the same page.
-        const writtenPages = new Map(
+        const writtenPages = new Map<string, { page?: KnowledgePage; pageDigest: Sha256Digest }>(
           parsed.blocks.map(({ path, content }) => {
             if (typeof content !== 'string') {
-              return [
-                path,
-                { pageDigest: knowledgeFileDigest(path, content, pagesDirectory) },
-              ] as const
+              return [path, { pageDigest: knowledgeFileDigest(path, content, pagesDirectory) }]
             }
             const page = knowledgePageFromMarkdown(
               path,
               toUSVString(knowledgeWriteContent(content)),
               pagesDirectory,
             )
-            return [path, { page, pageDigest: knowledgePageDigest(page) }] as const
+            return [path, { page, pageDigest: knowledgePageDigest(page) }]
           }),
         )
         const pageDigests = Object.fromEntries(
           [...writtenPages].map(([path, value]) => [path, value.pageDigest]),
         )
         const citationIdsByPath = Object.fromEntries(
-          [...writtenPages].flatMap(([path, written]) =>
-            'page' in written && !path.endsWith('.b64')
-              ? [
-                  [
-                    path,
-                    formatKnowledgeCitationReference({ origin: 'here', pageId: written.page.id }),
-                  ],
-                ]
+          [...writtenPages].flatMap(([path, { page }]) =>
+            page && !path.endsWith('.b64')
+              ? [[path, formatKnowledgeCitationReference({ origin: 'here', pageId: page.id })]]
               : [],
           ),
         )
@@ -770,9 +763,8 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           try {
             router.publishMany(
               value.written.flatMap((path) => {
-                const written = writtenPages.get(path)!
-                if (!('page' in written) || path.endsWith('.b64')) return []
-                const { page, pageDigest } = written
+                const { page, pageDigest } = writtenPages.get(path)!
+                if (!page || path.endsWith('.b64')) return []
                 const post = publicationFor('here', page, pageDigest, options.actorId)
                 scope.changed(post.key, { entry: { origin: 'here', page }, pageDigest })
                 return [post]
