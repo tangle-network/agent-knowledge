@@ -4,7 +4,7 @@
 
 `knowledge_record` takes a picture or another binary file as `proposal { path, base64 }` and stores the decoded bytes under that name. Before, a proposal could only hold text, so agents saved pictures as base64 text in `.b64` files. Markdown pages still take `content`, and existing `.b64` files read as before.
 
-The `pageDigest` of a file that is not a `.md` page is now the SHA-256 of its exact bytes. Before, it was read as Markdown, so two different files could share a digest and an edit could overwrite a newer one. A caller that still holds such a file's earlier digest is refused once, with nothing changed. The error names the current digest, and an edit that passes it goes through. Digests of Markdown pages do not change. `knowledgeFileDigest` is exported for a host that computes the digest itself.
+The `pageDigest` of a file that is not a `.md` page is now the SHA-256 of its exact bytes. Before, it was read as Markdown, so two different files could share a digest and an edit could overwrite a newer one. A caller that still holds such a file's earlier digest is refused once, with nothing changed. The error names the current digest, and an edit that passes it goes through. Digests of Markdown pages do not change, so two Markdown pages that differ only in front matter lines this package cannot parse still share one. `knowledgeFileDigest` is exported for a host that computes the digest itself.
 
 ## 23.0.20
 
