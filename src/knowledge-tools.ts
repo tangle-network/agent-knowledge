@@ -64,7 +64,11 @@ import {
 import { tokenizeText } from './lexical-index'
 import { measureKnowledgeMutation, withKnowledgeMutationLabel } from './mutation-lock'
 import { normalizePagesDirectory } from './pages-directory'
-import { applyParsedKnowledgeProposal, type KnowledgeWriteIntakeRequest } from './proposals'
+import {
+  applyParsedKnowledgeProposal,
+  type KnowledgeWriteIntakeRequest,
+  knowledgeFileDigest,
+} from './proposals'
 import {
   isKnowledgeToolChain,
   loadKnowledgeToolChain,
@@ -414,9 +418,13 @@ const recordInput = z.object({
       'For each existing page you edit or delete, pass its path and the pageDigest from your last write or knowledge_read. Null requires a new page. Missing entries permit new pages only; a deletion always needs one.',
     ),
   proposal: z
-    .union([z.string().min(1), z.strictObject({ path: z.string().min(1), content: z.string() })])
+    .union([
+      z.string().min(1),
+      z.strictObject({ path: z.string().min(1), content: z.string() }),
+      z.strictObject({ path: z.string().min(1), base64: z.string() }),
+    ])
     .describe(
-      'One literal page as { path, content }, or one or more complete FILE blocks and ---DELETE: <page-path>--- lines. A FILE block begins with ---FILE: <page-path>--- and ends with ---END FILE---, each on its own line, with the page content between them. A DELETE line removes the page. Every block must be valid; malformed or empty proposals change nothing and return an error.',
+      'One literal page as { path, content }, one attachment such as a picture as { path, base64 }, which stores the decoded bytes under that name, or one or more complete FILE blocks and ---DELETE: <page-path>--- lines. A FILE block begins with ---FILE: <page-path>--- and ends with ---END FILE---, each on its own line, with the page content between them. A DELETE line removes the page. Every block must be valid; malformed or empty proposals change nothing and return an error.',
     ),
 })
 const resolveInput = z.object({ references: z.array(z.string().min(1)).min(1) })
@@ -676,7 +684,7 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
 
     tool(
       'knowledge_record',
-      `Write pages into this run's store under ${pagesDirectory}/. For one page, pass proposal { path, content } to keep literal Markdown. To edit it, also pass expectedPageDigest with the pageDigest from the last write or knowledge_read. Pass citationIdsByPath[path] as knowledge_read pageId or send it to a peer in this run. For a batch, use complete blocks with delimiters on their own lines:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nTo delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. For batches or deletions, use expectedPageDigests[path] instead, keyed like the returned pageDigests. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
+      `Write pages into this run's store under ${pagesDirectory}/. For one page, pass proposal { path, content } to keep literal Markdown. For a picture or another binary file, pass proposal { path, base64 } with its own file name, such as chart.png; the store keeps the decoded bytes. To edit it, also pass expectedPageDigest with the pageDigest from the last write or knowledge_read. Pass citationIdsByPath[path] as knowledge_read pageId or send it to a peer in this run. For a batch, use complete blocks with delimiters on their own lines:\n---FILE: ${pagesDirectory}/example.md---\n# Example\nPage content.\n---END FILE---\nTo delete a page, add the line ---DELETE: ${pagesDirectory}/example.md---. For batches or deletions, use expectedPageDigests[path] instead, keyed like the returned pageDigests. Stale edits or deletions and malformed, unsafe, or empty proposals are rejected before changing any pages.`,
       recordInput,
       async (input) => {
         const parsed = parseKnowledgeProposal(input.proposal, [`${pagesDirectory}/`])
@@ -714,6 +722,12 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
         // read after commit could identify a later writer's version of the same page.
         const writtenPages = new Map(
           parsed.blocks.map(({ path, content }) => {
+            if (typeof content !== 'string') {
+              return [
+                path,
+                { pageDigest: knowledgeFileDigest(path, content, pagesDirectory) },
+              ] as const
+            }
             const page = knowledgePageFromMarkdown(
               path,
               toUSVString(knowledgeWriteContent(content)),
@@ -726,12 +740,16 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           [...writtenPages].map(([path, value]) => [path, value.pageDigest]),
         )
         const citationIdsByPath = Object.fromEntries(
-          [...writtenPages]
-            .filter(([path]) => !path.endsWith('.b64'))
-            .map(([path, { page }]) => [
-              path,
-              formatKnowledgeCitationReference({ origin: 'here', pageId: page.id }),
-            ]),
+          [...writtenPages].flatMap(([path, written]) =>
+            'page' in written && !path.endsWith('.b64')
+              ? [
+                  [
+                    path,
+                    formatKnowledgeCitationReference({ origin: 'here', pageId: written.page.id }),
+                  ],
+                ]
+              : [],
+          ),
         )
         const { value, timing } = await measureKnowledgeMutation(() =>
           withKnowledgeMutationLabel(holder, () =>
@@ -751,14 +769,14 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           scope.snapshot = undefined
           try {
             router.publishMany(
-              value.written
-                .filter((path) => !path.endsWith('.b64'))
-                .map((path) => {
-                  const { page, pageDigest } = writtenPages.get(path)!
-                  const post = publicationFor('here', page, pageDigest, options.actorId)
-                  scope.changed(post.key, { entry: { origin: 'here', page }, pageDigest })
-                  return post
-                }),
+              value.written.flatMap((path) => {
+                const written = writtenPages.get(path)!
+                if (!('page' in written) || path.endsWith('.b64')) return []
+                const { page, pageDigest } = written
+                const post = publicationFor('here', page, pageDigest, options.actorId)
+                scope.changed(post.key, { entry: { origin: 'here', page }, pageDigest })
+                return [post]
+              }),
             )
             for (const path of parsed.deletes) {
               const key = feedKey('here', path)

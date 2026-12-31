@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { contentHash } from '@tangle-network/agent-eval'
@@ -47,6 +48,26 @@ export interface ApplyKnowledgeWriteBlocksOptions extends KnowledgePagesOptions 
 }
 
 /**
+ * Stable identity for a stored file. Text has the digest of its page. Bytes that are not UTF-8 have the
+ * digest of the bytes, because decoding would give different files one identity.
+ */
+export function knowledgeFileDigest(
+  path: string,
+  bytes: Uint8Array,
+  pagesDirectory: string,
+): Sha256Digest {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const text = buffer.toString('utf8')
+  if (isKnowledgePagePath(path) || isUtf8(buffer)) {
+    return knowledgePageDigest(knowledgePageFromMarkdown(path, text, pagesDirectory))
+  }
+  return `sha256:${createHash('sha256').update(buffer).digest('hex')}`
+}
+
+const contentBytes = (content: string | Buffer) =>
+  typeof content === 'string' ? Buffer.from(content) : content
+
+/**
  * Apply the FILE and DELETE blocks of a proposal under the pages directory, as
  * one transaction. A deletion is journaled with `afterHash: null`.
  *
@@ -76,8 +97,12 @@ export async function applyParsedKnowledgeProposal(
     throw new Error('A knowledge proposal cannot write and delete the same page.')
   }
   // A FILE-only proposal keeps its prior identity, so an interrupted write still resumes.
-  const blocks =
-    parsed.deletes.length === 0 ? parsed.blocks : { blocks: parsed.blocks, deletes: parsed.deletes }
+  const files = parsed.blocks.map(({ path, content }) =>
+    typeof content === 'string'
+      ? { path, content }
+      : { path, sha256: createHash('sha256').update(content).digest('hex') },
+  )
+  const blocks = parsed.deletes.length === 0 ? files : { blocks: files, deletes: parsed.deletes }
   const identity =
     options.actorId === undefined &&
     options.runId === undefined &&
@@ -95,7 +120,7 @@ export async function applyParsedKnowledgeProposal(
     root,
     async (lock) => {
       if (parsed.blocks.length > 0 || parsed.deletes.length > 0) {
-        const mutations: Array<KnowledgeFileMutation & { content: string | null }> = [
+        const mutations: Array<KnowledgeFileMutation> = [
           ...parsed.blocks.map((block) => ({
             path: block.path,
             content: knowledgeWriteContent(block.content),
@@ -118,13 +143,7 @@ export async function applyParsedKnowledgeProposal(
             const current =
               before === undefined
                 ? null
-                : knowledgePageDigest(
-                    knowledgePageFromMarkdown(
-                      mutation.path,
-                      Buffer.from(before.bytes).toString('utf8'),
-                      pagesDirectory,
-                    ),
-                  )
+                : knowledgeFileDigest(mutation.path, before.bytes, pagesDirectory)
             const expected = Object.hasOwn(expectedPageDigests, mutation.path)
               ? expectedPageDigests[mutation.path]
               : null
@@ -143,7 +162,7 @@ export async function applyParsedKnowledgeProposal(
                 !(Object.hasOwn(expectedPageDigests, mutation.path) && expected === null) &&
                 before !== undefined &&
                 mutation.content !== null &&
-                Buffer.from(before.bytes).equals(Buffer.from(mutation.content))
+                Buffer.from(before.bytes).equals(contentBytes(mutation.content))
               )
             ) {
               throw new Error(
@@ -159,7 +178,7 @@ export async function applyParsedKnowledgeProposal(
           const { views } = await readKnowledgePageViews([root], { pagesDirectory })
           assertKnowledgeWriteIntake(
             mutations.flatMap((mutation) =>
-              mutation.content !== null && isKnowledgePagePath(mutation.path)
+              typeof mutation.content === 'string' && isKnowledgePagePath(mutation.path)
                 ? [knowledgePageFromMarkdown(mutation.path, mutation.content, pagesDirectory)]
                 : [],
             ),

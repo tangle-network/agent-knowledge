@@ -205,6 +205,12 @@ export interface KnowledgeWriteBlock {
   content: string
 }
 
+/** One proposed file: a page's text, or an attachment's exact bytes. */
+export interface KnowledgeProposalBlock {
+  path: string
+  content: string | Buffer
+}
+
 export interface KnowledgeWriteParseResult {
   blocks: KnowledgeWriteBlock[]
   warnings: string[]

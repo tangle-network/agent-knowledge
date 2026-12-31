@@ -18,6 +18,7 @@ const tools = createKnowledgeTools({
 `knowledge_read` reports an id visible at two origins as `ambiguous` with both candidates, and never chooses one.
 `knowledge_record` writes into this run's store through the intake gate.
 Pass `proposal: { path, content }` to record a single page with literal Markdown. A text proposal uses complete `---FILE: <page-path>---` / `---END FILE---` blocks, with delimiters on separate lines.
+Pass `proposal: { path, base64 }` to record one attachment, such as a picture. The store keeps the decoded bytes under that file name, so `chart.png` is a PNG on disk. A Markdown page is text and cannot be sent this way.
 The tool rejects malformed, unsafe, or empty proposals before writing any pages.
 Each write returns `pageDigests` keyed by written path and `pageDigest` when it writes one page.
 For each Markdown page, pass `citationIdsByPath[path]` as `knowledge_read`'s `pageId` or send it to another agent in this run.
