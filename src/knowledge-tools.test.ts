@@ -699,9 +699,9 @@ describe('tool view invalidation', () => {
     ]) {
       await expect(call('knowledge_record', { proposal })).rejects.toThrow()
     }
-    expect((await readdir(join(stores.storePath('run-a'), 'knowledge'))).includes('other.png')).toBe(
-      false,
-    )
+    expect(
+      (await readdir(join(stores.storePath('run-a'), 'knowledge'))).includes('other.png'),
+    ).toBe(false)
     const pages = await loadKnowledgePages(stores.storePath('run-a'))
     expect(pages.some((page) => page.path === path)).toBe(false)
   })
