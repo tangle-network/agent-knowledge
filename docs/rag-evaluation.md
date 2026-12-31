@@ -1,9 +1,5 @@
 # Evaluate and improve RAG
 
-> Extracted from the README — see the [README](../README.md) for the package overview.
-
-## Evaluate and improve RAG
-
 Use the narrowest API that matches the job:
 
 | API | What it does |
