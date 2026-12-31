@@ -1,6 +1,6 @@
 # Changelog
 
-## 23.1.0
+## 23.0.21
 
 `knowledge_record` takes a picture or another binary file as `proposal { path, base64 }` and stores the decoded bytes under that name. Before, a proposal could only hold text, so agents saved pictures as base64 text in `.b64` files. Markdown pages still take `content`, and existing `.b64` files read as before.
 
