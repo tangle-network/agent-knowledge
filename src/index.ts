@@ -84,6 +84,7 @@ export {
   applyKnowledgeWriteBlocks,
   applyKnowledgeWriteBlocksFile,
   type KnowledgeWriteIntakeRequest,
+  knowledgeFileDigest,
 } from './proposals'
 export * from './propose-from-finding'
 export * from './qmd-search-provider'
