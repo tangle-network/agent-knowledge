@@ -670,6 +670,42 @@ describe('tool view invalidation', () => {
     expect(last.pageDigests).toEqual({ [path]: last.pageDigest })
   })
 
+  it('stores an attachment as its own bytes and guards each revision by them', async () => {
+    const path = 'knowledge/chart.png'
+    const stored = join(stores.storePath('run-a'), path)
+    // Neither is UTF-8, and decoding turns both into the same text.
+    const [first, second] = [0xfe, 0xff].map((byte) => Buffer.from([0x89, 0x50, 0x4e, 0x47, byte]))
+    const send = (bytes: Buffer, expectedPageDigest?: unknown) =>
+      call('knowledge_record', {
+        proposal: { path, base64: bytes.toString('base64') },
+        ...(expectedPageDigest === undefined ? {} : { expectedPageDigest }),
+      })
+    const written = await send(first!)
+    expect(await readFile(stored)).toEqual(first)
+    expect(written).toMatchObject({ written: [path], citationIdsByPath: {} })
+    expect(await send(first!)).toMatchObject({ pageDigest: written.pageDigest })
+    await expect(send(second!)).rejects.toThrow('knowledge page changed')
+    const changed = await send(second!, written.pageDigest)
+    expect(changed.pageDigest).not.toBe(written.pageDigest)
+    await expect(send(Buffer.from('third'), written.pageDigest)).rejects.toThrow('page changed')
+    expect(await readFile(stored)).toEqual(second)
+    await send(Buffer.alloc(0), changed.pageDigest)
+    expect(await readFile(stored)).toHaveLength(0)
+    for (const proposal of [
+      { path: 'knowledge/page.md', base64: first!.toString('base64') },
+      { path: 'knowledge/other.png', base64: 'not base64!' },
+      { path: 'knowledge/other.png.b64', base64: first!.toString('base64') },
+      { path: '../other.png', base64: first!.toString('base64') },
+      { path: 'knowledge/other.png', base64: '', content: '' },
+    ]) {
+      await expect(call('knowledge_record', { proposal })).rejects.toThrow()
+    }
+    const names = await readdir(join(stores.storePath('run-a'), 'knowledge'))
+    expect(names.some((name) => name.startsWith('other.png'))).toBe(false)
+    const pages = await loadKnowledgePages(stores.storePath('run-a'))
+    expect(pages.some((page) => page.path === path)).toBe(false)
+  })
+
   it('persists a new snapshot after a write without the store lock or the epoch', async () => {
     const path = stores.storePath('run-a')
     await writePage(path, 'budget', 'Retry budget is three attempts.')

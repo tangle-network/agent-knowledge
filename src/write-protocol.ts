@@ -1,14 +1,22 @@
-import type { KnowledgeWriteParseResult } from './types'
+import type { KnowledgeProposalBlock, KnowledgeWriteParseResult } from './types'
 
 const OPENER_LINE = /^---\s*FILE:\s*(.+?)\s*---\s*$/i
 const DELETE_LINE = /^---\s*DELETE:\s*(.+?)\s*---\s*$/i
 const CLOSER_LINE = /^---\s*END\s+FILE\s*---\s*$/i
 const FENCE_LINE = /^\s{0,3}(```+|~~~+)/
 
-/** Knowledge persists a final newline for every FILE block. */
-export function knowledgeWriteContent(content: string): string {
+/** Knowledge persists a final newline for every text file. Bytes are kept exactly as they came. */
+export function knowledgeWriteContent(content: string): string
+export function knowledgeWriteContent(content: string | Buffer): string | Buffer
+export function knowledgeWriteContent(content: string | Buffer): string | Buffer {
+  if (typeof content !== 'string') return content
   return content.endsWith('\n') ? content : `${content}\n`
 }
+
+/** One file of a proposal: literal text, or an attachment's bytes in base64. */
+export type KnowledgeProposalFile =
+  | { path: string; content: string }
+  | { path: string; base64: string }
 
 export function isSafeKnowledgePath(path: string, allowedPrefixes = ['knowledge/']): boolean {
   if (typeof path !== 'string' || path.trim() === '') return false
@@ -28,21 +36,51 @@ export function parseKnowledgeWriteBlocks(
   text: string,
   allowedPrefixes = ['knowledge/'],
 ): KnowledgeWriteParseResult {
-  const { blocks, warnings } = parseKnowledgeProposal(text, allowedPrefixes)
+  const { blocks, warnings } = parseKnowledgeProposalText(text, allowedPrefixes)
   return { blocks, warnings }
 }
 
-/** FILE blocks plus the paths of single-line `---DELETE: <path>---` blocks. */
+export interface ParsedKnowledgeProposal {
+  blocks: KnowledgeProposalBlock[]
+  deletes: string[]
+  warnings: string[]
+}
+
+/** A proposal's files, and the paths it deletes. */
 export function parseKnowledgeProposal(
-  proposal: string | { path: string; content: string },
+  proposal: string | KnowledgeProposalFile,
   allowedPrefixes = ['knowledge/'],
-): KnowledgeWriteParseResult & { deletes: string[] } {
-  if (typeof proposal !== 'string') {
-    if (!isSafeKnowledgePath(proposal.path, allowedPrefixes)) {
-      return { blocks: [], deletes: [], warnings: [`Unsafe page path "${proposal.path}".`] }
-    }
-    return { blocks: [proposal], deletes: [], warnings: [] }
+): ParsedKnowledgeProposal {
+  if (typeof proposal === 'string') return parseKnowledgeProposalText(proposal, allowedPrefixes)
+  const { path } = proposal
+  const refuse = (warning: string) => ({ blocks: [], deletes: [], warnings: [warning] })
+  if (!isSafeKnowledgePath(path, allowedPrefixes)) {
+    return refuse(`Unsafe page path "${path}". Start it with ${allowedPrefixes.join(' or ')}.`)
   }
+  if ('content' in proposal) {
+    return { blocks: [{ path, content: proposal.content }], deletes: [], warnings: [] }
+  }
+  // A page is read, searched and cited as text, so its bytes would bypass every check on text.
+  if (path.toLowerCase().endsWith('.md')) {
+    return refuse(`"${path}" is a Markdown page. Pass its text as content.`)
+  }
+  // Every reader decodes a .b64 file, so decoded bytes under that name would come out broken.
+  if (path.toLowerCase().endsWith('.b64')) {
+    return refuse(`base64 is stored decoded. Name the file itself: "${path.slice(0, -4)}".`)
+  }
+  const content = Buffer.from(proposal.base64, 'base64')
+  // Node skips what is not base64, which would store other bytes than the caller sent.
+  if (content.toString('base64') !== proposal.base64) {
+    return refuse(`The bytes of "${path}" are not standard padded base64.`)
+  }
+  return { blocks: [{ path, content }], deletes: [], warnings: [] }
+}
+
+/** FILE blocks plus the paths of single-line `---DELETE: <path>---` blocks. */
+function parseKnowledgeProposalText(
+  proposal: string,
+  allowedPrefixes: string[],
+): KnowledgeWriteParseResult & { deletes: string[] } {
   const lines = proposal.replace(/\r\n/g, '\n').split('\n')
   const blocks: KnowledgeWriteParseResult['blocks'] = []
   const deletes: string[] = []

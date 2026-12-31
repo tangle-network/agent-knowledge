@@ -196,6 +196,7 @@
       "KnowledgePromotionErrorCode": "type f9732f3c3594",
       "KnowledgePromotionRecord": "type 0a00548afddb",
       "KnowledgeProposal": "type d2830fd59c02",
+      "KnowledgeProposalBlock": "value fee5f925b9bf",
       "KnowledgeProposalParseError": "value a10b13b62b21",
       "KnowledgeReadOptions": "type 96c0affb64a1",
       "KnowledgeReadinessSpec": "type 946661b52948",
@@ -1188,6 +1189,7 @@
     "fdec22a48370": {"iteration":"12886f9d","candidateId":"473287f8","baseHash":"473287f8","candidateHash?":"473287f8","evidenceHash?":"473287f8","promotionPlanHash?":"473287f8","finalEvaluationStartedAt?":"473287f8","status":"ffe9f4ba","createdAt":"473287f8","updatedAt":"473287f8","~form":"TSInterfaceDeclaration"},
     "fe9fe35244bf": {"~form":"function","@0":["fe9fe352",{"(0)":"83185070","=>":["e43542dd",{"Promise<>":"8480371f"}]}]},
     "febfce5cc05e": {"id":"473287f8","text":"473287f8","supportingHosts":"5444db16","supportingUris":"5444db16","contradicts":"5444db16","contested":"bf84d3d6","firstSeenRound":"12886f9d","~form":"TSInterfaceDeclaration"},
+    "fee5f925b9bf": {"path":"473287f8","content":["9370605b",{"|473287f8":1,"|e44193fd":1}],"~form":"TSInterfaceDeclaration"},
     "ffec05529ae9": {"~form":"function","@0":["ffec0552",{"(0)":"1b2b61a9","(1)":"473287f8","=>":"473287f8"}]},
     "ffee5bd8b16b": {"(0)":"25532deb","=>":["ed4fedb2",{"|21ac91ab":["21ac91ab",{"Promise<>":"eecd30cc"}],"|eecd30cc":1}],"~form":"TSTypeAliasDeclaration"}
   }
