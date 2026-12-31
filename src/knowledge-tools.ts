@@ -730,12 +730,12 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
             if (typeof content !== 'string') {
               return [path, { pageDigest: knowledgeFileDigest(path, content, pagesDirectory) }]
             }
-            const page = knowledgePageFromMarkdown(
+            const text = toUSVString(knowledgeWriteContent(content))
+            const page = knowledgePageFromMarkdown(path, text, pagesDirectory)
+            return [
               path,
-              toUSVString(knowledgeWriteContent(content)),
-              pagesDirectory,
-            )
-            return [path, { page, pageDigest: knowledgePageDigest(page) }]
+              { page, pageDigest: knowledgeFileDigest(path, Buffer.from(text), pagesDirectory) },
+            ]
           }),
         )
         const pageDigests = Object.fromEntries(
@@ -767,8 +767,9 @@ export function createKnowledgeTools(options: CreateKnowledgeToolsOptions): Tool
           try {
             router.publishMany(
               value.written.flatMap((path) => {
-                const { page, pageDigest } = writtenPages.get(path)!
+                const { page } = writtenPages.get(path)!
                 if (!page || path.endsWith('.b64')) return []
+                const pageDigest = knowledgePageDigest(page)
                 const post = publicationFor('here', page, pageDigest, options.actorId)
                 scope.changed(post.key, { entry: { origin: 'here', page }, pageDigest })
                 return [post]

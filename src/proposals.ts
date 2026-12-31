@@ -1,4 +1,3 @@
-import { isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { contentHash } from '@tangle-network/agent-eval'
@@ -48,20 +47,19 @@ export interface ApplyKnowledgeWriteBlocksOptions extends KnowledgePagesOptions 
 }
 
 /**
- * Stable identity for a stored file. Text has the digest of its page. Bytes that are not UTF-8 have the
- * digest of the bytes, because decoding would give different files one identity.
+ * Stable identity for a stored file: a Markdown page's digest, or the digest of any other file's exact bytes.
+ * Reading another file as Markdown would drop front matter it cannot parse and give different files one identity.
  */
 export function knowledgeFileDigest(
   path: string,
   bytes: Uint8Array,
   pagesDirectory: string,
 ): Sha256Digest {
-  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const text = buffer.toString('utf8')
-  if (isKnowledgePagePath(path) || isUtf8(buffer)) {
+  if (path.endsWith('.md')) {
+    const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8')
     return knowledgePageDigest(knowledgePageFromMarkdown(path, text, pagesDirectory))
   }
-  return `sha256:${createHash('sha256').update(buffer).digest('hex')}`
+  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`
 }
 
 const contentBytes = (content: string | Buffer) =>

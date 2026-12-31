@@ -28,9 +28,10 @@ import {
   type KnowledgeRetrievalReceipt,
   verifyKnowledgeRetrievalDisposition,
 } from './knowledge-use-receipts'
+import { knowledgePageDigest } from './knowledge-visibility'
 import { withKnowledgeMutation } from './mutation-lock'
 import { createRunScopedStores, type RunScopedStores } from './run-scoped'
-import { initKnowledgeBase, loadKnowledgePages } from './store'
+import { initKnowledgeBase, knowledgePageFromMarkdown, loadKnowledgePages } from './store'
 import { KnowledgeDuplicateIntakeError } from './write-intake'
 
 let root: string
@@ -704,6 +705,33 @@ describe('tool view invalidation', () => {
     expect(names.some((name) => name.startsWith('other.png'))).toBe(false)
     const pages = await loadKnowledgePages(stores.storePath('run-a'))
     expect(pages.some((page) => page.path === path)).toBe(false)
+  })
+
+  it('refuses a digest that cannot tell two files apart, and names the one that can', async () => {
+    const path = 'knowledge/table.csv.b64'
+    const stored = join(stores.storePath('run-a'), path)
+    // Read as Markdown, both lose the lines between the rules and look the same.
+    const [first, second] = ['100,200', '999,888'].map((row) => `---\n${row}\n---\n300,400\n`)
+    // The digest this package gave such a file before 23.0.21, which a caller may still hold.
+    const earlier = (text: string) =>
+      knowledgePageDigest(knowledgePageFromMarkdown(path, text, 'knowledge'))
+    expect(earlier(first!)).toBe(earlier(second!))
+    const write = (content: string, expectedPageDigest?: unknown) =>
+      call('knowledge_record', {
+        proposal: { path, content },
+        ...(expectedPageDigest === undefined ? {} : { expectedPageDigest }),
+      })
+    const written = await write(first!)
+    const changed = await write(second!, written.pageDigest)
+    expect(changed.pageDigest).not.toBe(written.pageDigest)
+    for (const stale of [written.pageDigest, earlier(first!)]) {
+      const refusal = await write('300,400\n', stale).catch((error: Error) => error.message)
+      expect(refusal).toContain(`current digest: ${changed.pageDigest}`)
+    }
+    expect(await readFile(stored, 'utf8')).toBe(second)
+    // The refusal names the digest that works, so nobody stays locked out.
+    await write('300,400\n', changed.pageDigest)
+    expect(await readFile(stored, 'utf8')).toBe('300,400\n')
   })
 
   it('persists a new snapshot after a write without the store lock or the epoch', async () => {
