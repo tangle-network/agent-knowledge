@@ -16,6 +16,11 @@
 // committed and while the run lease, the store lock and the transaction are all held, and waits
 // there to be killed.
 //
+// With `config.session` ({ sharedRoot, source?, calls, promote? }) it instead acts as one runtime
+// with its own run stores under `root`: it captures `source` into its run store, makes each
+// [tool name, input] call through the knowledge tools, promotes with the options in `promote`, and
+// prints `session <json>` with the tool results, the retrieval receipts and the promotion record.
+//
 // Every process warning is forwarded to stdout as one line, `warning <code> <message>`, so a
 // parent can count recovery warnings that `--no-warnings` keeps off stderr.
 import { register } from 'node:module'
@@ -61,6 +66,29 @@ if (config.promotion) {
       },
     },
   })
+}
+
+if (config.session) {
+  const { sharedRoot, source: captured, calls, promote } = config.session
+  const runStores = knowledge.createRunScopedStores({ root: config.root, sharedRoot })
+  await runStores.init(config.runId)
+  if (captured) await knowledge.addSourceText(runStores.storePath(config.runId), captured)
+  const receipts = []
+  const tools = knowledge.createKnowledgeTools({
+    stores: runStores,
+    runId: config.runId,
+    retrieverVersion: 'test',
+    actorId: config.actorId,
+    intake: {},
+    recordRetrieval: (receipt) => void receipts.push(receipt),
+  })
+  const results = []
+  for (const [name, input] of calls) {
+    results.push(await tools.find((tool) => tool.name === name).handler(input))
+  }
+  const promotion =
+    promote && (await knowledge.promoteRunScopedPages(runStores, config.runId, promote))
+  process.stdout.write(`session ${JSON.stringify({ results, receipts, promotion })}\n`)
 }
 
 const stores = knowledge.createRunScopedStores({ root: config.root })
