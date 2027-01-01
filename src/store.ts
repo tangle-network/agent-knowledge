@@ -198,6 +198,7 @@ function loadView(root: string, pagesDirectory: string, previous?: KnowledgePage
       const known = previous?.files.get(file.path)?.page
       const same =
         known?.text === page.text &&
+        known.rawFrontmatter === page.rawFrontmatter &&
         JSON.stringify(known.frontmatter) === JSON.stringify(page.frontmatter)
       files.set(file.path, { generation: trusted(file), page: same ? known : freezeView(page) })
     }
@@ -258,7 +259,7 @@ export function knowledgePageFromMarkdown(
 ): KnowledgePage {
   const rel = path.replace(/\\/g, '/')
   const pagesPrefix = `${normalizePagesDirectory(pagesDirectory)}/`
-  const { frontmatter, body } = parseFrontmatter(content)
+  const { frontmatter, rawFrontmatter, body } = parseFrontmatter(content)
   const title =
     stringField(frontmatter.title) ??
     firstHeading(body) ??
@@ -273,6 +274,7 @@ export function knowledgePageFromMarkdown(
     title,
     text: body,
     frontmatter,
+    ...(rawFrontmatter === undefined ? {} : { rawFrontmatter }),
     sourceIds: arrayField(frontmatter.sources),
     tags: arrayField(frontmatter.tags),
     outLinks: extractWikilinks(body).map(normalizeLinkTarget),

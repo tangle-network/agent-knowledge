@@ -734,6 +734,87 @@ describe('tool view invalidation', () => {
     expect(await readFile(stored, 'utf8')).toBe('300,400\n')
   })
 
+  it('tells two pages apart by front matter lines it cannot parse, in edits, reads and the feed', async () => {
+    const path = 'knowledge/retry.md'
+    const stored = join(stores.storePath('run-a'), path)
+    const withAttempts = (attempts: number) =>
+      `---\nid: retry\ntitle: Retry budget\nresult:\n  attempts: ${attempts}\n---\n# Retry budget\n`
+    const router = await openRunKnowledgeFeed(stores, 'run-a')
+    const as = (actorId: string) => {
+      const bound = new Map(
+        createKnowledgeTools({
+          stores,
+          runId: 'run-a',
+          actorId,
+          retrieverVersion: 'test-front-matter',
+          feedRouter: router,
+          feedContext: 'retry budget',
+          recordRetrieval: (receipt) => {
+            recorded.push(receipt)
+          },
+        }).map((entry) => [entry.name, entry]),
+      )
+      return async (name: string, input: unknown) =>
+        (await bound.get(name)!.handler(input, {})) as Record<string, unknown>
+    }
+    const [writer, editor, reader] = ['writer', 'editor', 'reader'].map(as)
+    const digestRead = async (tool: typeof call) =>
+      ((await tool('knowledge_read', { pageId: 'retry' })).page as { pageDigest: string })
+        .pageDigest
+
+    const first = await writer!('knowledge_record', {
+      proposal: { path, content: withAttempts(3) },
+    })
+    const offered = await reader!('knowledge_feed', {})
+    expect(offered.citationIds).toEqual(['here::retry'])
+    // Two agents read the same version, and the writer saves first.
+    expect(await digestRead(editor!)).toBe(first.pageDigest)
+    const second = await writer!('knowledge_record', {
+      proposal: { path, content: withAttempts(9) },
+      expectedPageDigest: first.pageDigest,
+    })
+    expect(second.pageDigest).not.toBe(first.pageDigest)
+    await expect(
+      editor!('knowledge_record', {
+        proposal: { path, content: withAttempts(5) },
+        expectedPageDigest: first.pageDigest,
+      }),
+    ).rejects.toThrow(`current digest: ${second.pageDigest}`)
+    expect(await readFile(stored, 'utf8')).toBe(withAttempts(9))
+    expect(await digestRead(editor!)).toBe(second.pageDigest)
+
+    // The feed offers the new version once, and the first receipt still names the old one.
+    const revised = await reader!('knowledge_feed', { cursor: offered.nextCursor })
+    expect(revised.citationIds).toEqual(['here::retry'])
+    const offers = recorded.filter((receipt) => receipt.actorId === 'reader')
+    expect(offers.map((receipt) => receipt.results[0]?.pageDigest)).toEqual([
+      first.pageDigest,
+      second.pageDigest,
+    ])
+    const last = await reader!('knowledge_feed', { cursor: revised.nextCursor })
+    expect(last.citationIds).toEqual([])
+
+    // A file changed outside the tools gets its own digest too.
+    await writeFile(stored, withAttempts(7))
+    expect(await digestRead(editor!)).not.toBe(second.pageDigest)
+  })
+
+  it('covers a repeated key, and leaves every fully parsed page the digest it had', () => {
+    const digest = (frontmatter: string) =>
+      knowledgePageDigest(
+        knowledgePageFromMarkdown(
+          'knowledge/a.md',
+          `---\n${frontmatter}\n---\nBody\n`,
+          'knowledge',
+        ),
+      )
+    expect(digest('title: A\nowner: x\nowner: y')).not.toBe(digest('title: A\nowner: y'))
+    // The value 23.0.20 computes. Receipts and held digests of such pages must keep working.
+    expect(digest('title: A\n\ntags:\n  - one\ncount: 2')).toBe(
+      'sha256:4d3da7ef91b040675242663689b9e2393e9c4cfb322e9cf8958bbc86ae5f2140',
+    )
+  })
+
   it('persists a new snapshot after a write without the store lock or the epoch', async () => {
     const path = stores.storePath('run-a')
     await writePage(path, 'budget', 'Retry budget is three attempts.')

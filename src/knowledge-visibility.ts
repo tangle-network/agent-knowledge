@@ -27,6 +27,8 @@ export function knowledgePageDigest(page: KnowledgePage): Sha256Digest {
     title: page.title,
     text: page.text,
     frontmatter: page.frontmatter,
+    // Covers the lines `frontmatter` leaves out. Every other page keeps the digest it always had.
+    ...(page.rawFrontmatter === undefined ? {} : { rawFrontmatter: page.rawFrontmatter }),
     sourceIds: [...page.sourceIds],
     tags: [...page.tags],
     outLinks: [...page.outLinks],

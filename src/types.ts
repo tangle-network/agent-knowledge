@@ -92,6 +92,8 @@ export interface KnowledgePage {
   title: string
   text: string
   frontmatter: Record<string, unknown>
+  /** The front matter as written, present only when `frontmatter` leaves out some of its lines. */
+  rawFrontmatter?: string
   sourceIds: string[]
   tags: string[]
   outLinks: string[]
