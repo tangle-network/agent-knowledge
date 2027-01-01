@@ -713,8 +713,12 @@ describe('tool view invalidation', () => {
     // Read as Markdown, both lose the lines between the rules and look the same.
     const [first, second] = ['100,200', '999,888'].map((row) => `---\n${row}\n---\n300,400\n`)
     // The digest this package gave such a file before 23.0.21, which a caller may still hold.
+    // It left out the lines that the parser skips.
     const earlier = (text: string) =>
-      knowledgePageDigest(knowledgePageFromMarkdown(path, text, 'knowledge'))
+      knowledgePageDigest({
+        ...knowledgePageFromMarkdown(path, text, 'knowledge'),
+        rawFrontmatter: undefined,
+      })
     expect(earlier(first!)).toBe(earlier(second!))
     const write = (content: string, expectedPageDigest?: unknown) =>
       call('knowledge_record', {

@@ -4,7 +4,7 @@
 
 Two Markdown pages that differ only in front matter lines this package cannot parse, such as nested YAML, comments or a repeated key, now have different `pageDigest`s. Before, they shared one, so an edit that passed the digest of an older version could overwrite a newer one, and the feed never offered the newer one. Pages whose front matter is parsed completely keep their digests.
 
-A page with such lines gets a new digest once. An edit that still holds the earlier digest is refused with nothing changed, and the error names the current digest. Stored receipts keep the digest they were written with and verify as before. `parseFrontmatter` and `KnowledgePage` carry the front matter as written in `rawFrontmatter`, only when some of its lines are missing from `frontmatter`.
+A page with such lines gets a new digest once. An edit that still holds the earlier digest is refused with nothing changed, and the error names the current digest. Stored receipts keep the digest they were written with and verify as before. Code that computes a digest again from such a page and looks for it in older receipts finds no match. `parseFrontmatter` and `KnowledgePage` carry the front matter as written in `rawFrontmatter`, only when some of its lines are missing from `frontmatter`.
 
 ## 23.0.21
 
