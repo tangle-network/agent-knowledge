@@ -28,6 +28,7 @@ For a single edit, pass `{ proposal: { path, content }, expectedPageDigest: page
 The tool binds the digest to the sole proposed page. For a batch or deletion, use `expectedPageDigests[path]` for each existing page instead.
 The map still works for one page. Supplying both forms rejects the entire write.
 The write checks each digest under the store lock.
+A page's digest also covers front matter lines the store cannot parse, so a change to nested YAML or a comment counts as a new version.
 A stale edit refuses the whole proposal and names the current digest.
 A `---DELETE: <page-path>---` line removes a page and requires its pageDigest in expectedPageDigests.
 The removal is journaled with `afterHash: null`, so retained history keeps the removed bytes, actor and run.

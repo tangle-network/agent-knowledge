@@ -1,5 +1,7 @@
 export interface ParsedFrontmatter {
   frontmatter: Record<string, unknown>
+  /** The front matter as written, present only when `frontmatter` leaves out some of its lines. */
+  rawFrontmatter?: string
   body: string
 }
 
@@ -10,7 +12,8 @@ export function parseFrontmatter(content: string): ParsedFrontmatter {
   if (end < 0) return { frontmatter: {}, body: normalized }
   const raw = normalized.slice(4, end)
   const after = normalized.slice(end).replace(/^\n---\s*\n?/, '')
-  return { frontmatter: parseSimpleYaml(raw), body: after }
+  const { frontmatter, complete } = parseSimpleYaml(raw)
+  return { frontmatter, ...(complete ? {} : { rawFrontmatter: raw }), body: after }
 }
 
 export function formatFrontmatter(frontmatter: Record<string, unknown>, body: string): string {
@@ -21,14 +24,24 @@ export function formatFrontmatter(frontmatter: Record<string, unknown>, body: st
   return `---\n${lines.join('\n')}\n---\n${body.replace(/^\n+/, '')}`
 }
 
-function parseSimpleYaml(raw: string): Record<string, unknown> {
+/** `complete` is false when a line that is not blank is missing from `frontmatter`. */
+function parseSimpleYaml(raw: string): {
+  frontmatter: Record<string, unknown>
+  complete: boolean
+} {
   const out: Record<string, unknown> = {}
+  let complete = true
   const lines = raw.split('\n')
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
     const scalar = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line)
-    if (!scalar) continue
+    if (!scalar) {
+      if (line.trim() !== '') complete = false
+      continue
+    }
     const key = scalar[1]!
+    // A repeated key keeps only its last value.
+    if (Object.hasOwn(out, key)) complete = false
     const rest = scalar[2]!.trim()
     if (rest === '') {
       const items: unknown[] = []
@@ -43,7 +56,7 @@ function parseSimpleYaml(raw: string): Record<string, unknown> {
     }
     out[key] = parseYamlScalar(rest)
   }
-  return out
+  return { frontmatter: out, complete }
 }
 
 function parseYamlScalar(value: string): unknown {

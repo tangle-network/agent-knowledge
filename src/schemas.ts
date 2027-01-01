@@ -51,6 +51,7 @@ export const KnowledgePageSchema = z.object({
   title: z.string().min(1),
   text: z.string(),
   frontmatter: z.record(z.string(), z.unknown()),
+  rawFrontmatter: z.string().optional(),
   sourceIds: z.array(z.string()),
   tags: z.array(z.string()),
   outLinks: z.array(z.string()),

@@ -1,5 +1,11 @@
 # Changelog
 
+## 23.0.22
+
+Two Markdown pages that differ only in front matter lines this package cannot parse, such as nested YAML, comments or a repeated key, now have different `pageDigest`s. Before, they shared one, so an edit that passed the digest of an older version could overwrite a newer one, and the feed never offered the newer one. Pages whose front matter is parsed completely keep their digests.
+
+A page with such lines gets a new digest once. An edit that still holds the earlier digest is refused with nothing changed, and the error names the current digest. Stored receipts keep the digest they were written with and verify as before. Code that computes a digest again from such a page and looks for it in older receipts finds no match. `parseFrontmatter` and `KnowledgePage` carry the front matter as written in `rawFrontmatter`, only when some of its lines are missing from `frontmatter`.
+
 ## 23.0.21
 
 `knowledge_record` takes a picture or another binary file as `proposal { path, base64 }` and stores the decoded bytes under that name. Before, a proposal could only hold text, so agents saved pictures as base64 text in `.b64` files. Markdown pages still take `content`, and existing `.b64` files read as before.
